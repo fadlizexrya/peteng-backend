@@ -146,7 +146,7 @@ func main() {
 			"GET",
 			"POST",
 			"PUT",
-			"Patch",
+			"PATCH",
 			"DELETE",
 			"OPTIONS",
 		},
@@ -307,6 +307,11 @@ func main() {
 		r.Get(
 			"/laporan",
 			laporanHandler.GetAllForDishub,
+		)
+
+		r.Get(
+			"/laporan/{id_laporan}",
+			laporanHandler.GetDetailDishub,
 		)
 
 		r.Patch(

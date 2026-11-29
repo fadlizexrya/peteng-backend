@@ -3,6 +3,7 @@ package http
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 
@@ -176,6 +177,32 @@ func (h *LaporanHandler) GetDetail(
 	})
 }
 
+// GET /api/dinas/laporan/{id_laporan}
+func (h *LaporanHandler) GetDetailDishub(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	idLaporan := chi.URLParam(r, "id_laporan")
+
+	detail, err := h.usecase.DetailLaporanDishub(r.Context(), idLaporan)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSONError(w, http.StatusNotFound, "Laporan tidak ditemukan")
+			return
+		}
+		log.Printf("gagal mengambil detail laporan %s: %v", idLaporan, err)
+		writeJSONError(w, http.StatusInternalServerError, "Gagal mengambil detail laporan")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "sukses",
+		"message": "Detail laporan berhasil diambil",
+		"data":    detail,
+	})
+}
+
 // GET /api/dinas/laporan
 func (h *LaporanHandler) GetAllForDishub(
 	w http.ResponseWriter,
@@ -183,6 +210,8 @@ func (h *LaporanHandler) GetAllForDishub(
 ) {
 	laporans, err := h.usecase.DaftarSemuaLaporan(r.Context())
 	if err != nil {
+		log.Printf("gagal mengambil daftar laporan untuk dishub: %v", err)
+
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 

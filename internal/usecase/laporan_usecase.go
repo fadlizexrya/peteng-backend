@@ -170,6 +170,38 @@ func (u *LaporanUsecase) DetailLaporanWarga(
 	return detail, nil
 }
 
+func (u *LaporanUsecase) DetailLaporanDishub(
+	ctx context.Context,
+	idLaporan string,
+) (*domain.LaporanDetail, error) {
+	laporan, err := u.laporanRepo.GetByID(ctx, idLaporan)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, pgx.ErrNoRows
+		}
+		return nil, err
+	}
+
+	progres, err := u.progresRepo.GetByLaporanID(ctx, laporan.IDLaporan)
+	if err != nil {
+		return nil, err
+	}
+
+	if u.validasiRepo != nil {
+		hasil, err := u.validasiRepo.GetTerbaru(ctx, laporan.IDLaporan)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		laporan.HasilValidasiAI = hasil
+	}
+
+	return &domain.LaporanDetail{
+		Laporan:       *laporan,
+		HasilValidasi: laporan.HasilValidasiAI,
+		Progres:       progres,
+	}, nil
+}
+
 func (u *LaporanUsecase) DaftarSemuaLaporan(
 	ctx context.Context,
 ) ([]domain.Laporan, error) {

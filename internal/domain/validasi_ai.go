@@ -27,7 +27,7 @@ type RiwayatHasilAI struct {
 	ModelVersion  *string         `json:"model_version"`
 	Pesan         *string         `json:"pesan"`
 	ResponseJSON  json.RawMessage `json:"response_json,omitempty"`
-	TanggalProses time.Time       `json:"tanggal_proses"`
+	TanggalProses *time.Time      `json:"tanggal_proses,omitempty"`
 }
 
 // Request untuk simulasi hasil validasi.
