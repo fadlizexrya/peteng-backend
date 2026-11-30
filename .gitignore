@@ -1,1 +1,6 @@
 .env
+firebase-service-account.json
+peteng-*-firebase-adminsdk-*.json
+*.exe
+*.exe~
+*.log

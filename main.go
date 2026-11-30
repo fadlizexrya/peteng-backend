@@ -12,6 +12,7 @@ import (
 	deliveryHttp "peteng-backend/internal/delivery/http"
 	"peteng-backend/internal/mailer"
 	petengMiddleware "peteng-backend/internal/middleware"
+	"peteng-backend/internal/notifikasi"
 	"peteng-backend/internal/repository"
 	"peteng-backend/internal/usecase"
 
@@ -70,13 +71,46 @@ func main() {
 		wargaUsecase,
 	)
 
+	// SETUP NOTIFIKASI PUSH (FCM)
+	notifikasiRepo := repository.NewNotifikasiRepository(db)
+
+	if err := notifikasiRepo.EnsureSchema(context.Background()); err != nil {
+		log.Printf(
+			"Peringatan: gagal menyiapkan kolom token notifikasi: %v",
+			err,
+		)
+	}
+
+	fcmClient, err := notifikasi.NewFromEnv()
+	if err != nil {
+		log.Printf("Notifikasi push nonaktif: %v", err)
+		fcmClient = nil
+	} else {
+		log.Println("Notifikasi push FCM aktif.")
+	}
+
+	notifikasiUsecase := usecase.NewNotifikasiUsecase(
+		notifikasiRepo,
+		fcmClient,
+	)
+	notifikasiHandler := deliveryHttp.NewNotifikasiHandler(
+		notifikasiUsecase,
+	)
+
 	// SETUP VALIDASI AI
 	validasiAIRepo := repository.NewValidasiAIRepository(db)
 	aiClient := usecase.NewHTTPAIServiceClient(os.Getenv("AI_SERVICE_URL"))
 	validasiAIUsecase := usecase.NewValidasiAIUsecase(validasiAIRepo, aiClient)
+	validasiAIUsecase.SetNotifier(notifikasiUsecase)
 
 	// SETUP LAPORAN
 	laporanRepo := repository.NewLaporanRepository(db)
+	if err := laporanRepo.EnsureSchema(context.Background()); err != nil {
+		log.Printf(
+			"Peringatan: gagal menyiapkan kolom penanganan laporan: %v",
+			err,
+		)
+	}
 	progresRepo := repository.NewProgresLaporanRepository(db)
 
 	laporanUsecase := usecase.NewLaporanUsecase(
@@ -84,6 +118,7 @@ func main() {
 		progresRepo,
 		validasiAIUsecase,
 	)
+	laporanUsecase.SetNotifier(notifikasiUsecase)
 	laporanHandler := deliveryHttp.NewLaporanHandler(
 		laporanUsecase,
 	)
@@ -99,6 +134,19 @@ func main() {
 	dinasHandler := deliveryHttp.NewDinasPerhubunganHandler(
 		dinasUsecase,
 	)
+
+	// SETUP ARTIKEL / INFORMASI JALAN
+	artikelRepo := repository.NewArtikelRepository(db)
+	if err := artikelRepo.EnsureSchema(context.Background()); err != nil {
+		log.Printf(
+			"Peringatan: gagal menyiapkan tabel artikel: %v",
+			err,
+		)
+	}
+
+	artikelUsecase := usecase.NewArtikelUsecase(artikelRepo)
+	artikelUsecase.SetNotifier(notifikasiUsecase)
+	artikelHandler := deliveryHttp.NewArtikelHandler(artikelUsecase)
 
 	// SETUP LOKASI
 	lokasiRepo := repository.NewLokasiRepository(db)
@@ -219,6 +267,12 @@ func main() {
 		navigasiHandler.CariRute,
 	)
 
+	// INFORMASI JALAN (publik, dibaca aplikasi warga)
+	r.Get(
+		"/api/artikel",
+		artikelHandler.GetAll,
+	)
+
 	// PROTECTED ROUTES WARGA
 	r.Route("/api/warga", func(r chi.Router) {
 
@@ -252,6 +306,17 @@ func main() {
 		r.Get(
 			"/laporan/{id_laporan}",
 			laporanHandler.GetDetail,
+		)
+
+		// Endpoint token notifikasi push perangkat
+		r.Post(
+			"/notifikasi/token",
+			notifikasiHandler.SimpanToken,
+		)
+
+		r.Delete(
+			"/notifikasi/token",
+			notifikasiHandler.HapusToken,
 		)
 	})
 
@@ -317,6 +382,33 @@ func main() {
 		r.Patch(
 			"/laporan/{id_laporan}/status",
 			laporanHandler.UpdateStatusDishub,
+		)
+
+		// Penanganan perbaikan oleh Dishub.
+		r.Post(
+			"/laporan/{id_laporan}/penanganan/mulai",
+			laporanHandler.MulaiPenanganan,
+		)
+
+		r.Post(
+			"/laporan/{id_laporan}/penanganan/bukti",
+			laporanHandler.SimpanBuktiPenanganan,
+		)
+
+		r.Post(
+			"/laporan/{id_laporan}/penanganan/verifikasi",
+			laporanHandler.VerifikasiBuktiPenanganan,
+		)
+
+		// Artikel / informasi jalan Dishub.
+		r.Post(
+			"/artikel",
+			artikelHandler.Create,
+		)
+
+		r.Delete(
+			"/artikel/{id_artikel}",
+			artikelHandler.Delete,
 		)
 
 		// Endpoint validasi AI untuk pengembangan

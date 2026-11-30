@@ -1,8 +1,10 @@
 package http
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -330,6 +332,168 @@ func (h *LaporanHandler) UpdateStatusDishub(
 		"status":  "sukses",
 		"message": "Status laporan dan progres berhasil diperbarui",
 	})
+}
+
+// POST /api/dinas/laporan/{id_laporan}/penanganan/mulai
+func (h *LaporanHandler) MulaiPenanganan(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	idDishub, ok := r.Context().Value(middleware.UserIDKey).(int)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "ID Dishub tidak ditemukan dari token")
+		return
+	}
+
+	idLaporan := chi.URLParam(r, "id_laporan")
+	err := h.usecase.MulaiPenanganan(r.Context(), idLaporan, idDishub)
+	if err != nil {
+		writePenangananError(w, err, "Gagal memulai penanganan laporan")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "sukses",
+		"message": "Penanganan laporan dimulai",
+	})
+}
+
+// POST /api/dinas/laporan/{id_laporan}/penanganan/bukti
+func (h *LaporanHandler) SimpanBuktiPenanganan(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	idDishub, ok := r.Context().Value(middleware.UserIDKey).(int)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "ID Dishub tidak ditemukan dari token")
+		return
+	}
+
+	idLaporan := chi.URLParam(r, "id_laporan")
+
+	const maxUpload = 8 << 20
+	if err := r.ParseMultipartForm(maxUpload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Form bukti penanganan tidak valid")
+		return
+	}
+
+	catatan := strings.TrimSpace(r.FormValue("catatan_penanganan"))
+	kondisi := strings.TrimSpace(r.FormValue("kondisi_penerangan"))
+
+	file, header, err := r.FormFile("foto_bukti")
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Foto bukti wajib diunggah")
+		return
+	}
+	defer file.Close()
+
+	if header.Size > maxUpload {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "Ukuran foto bukti maksimal 8 MB")
+		return
+	}
+
+	contentType := header.Header.Get("Content-Type")
+	switch contentType {
+	case "image/jpeg", "image/png", "image/webp":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "Foto bukti harus JPEG, PNG, atau WebP")
+		return
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, maxUpload+1))
+	if err != nil || len(data) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "Foto bukti tidak dapat dibaca")
+		return
+	}
+	if len(data) > maxUpload {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "Ukuran foto bukti maksimal 8 MB")
+		return
+	}
+
+	hasil, err := h.usecase.SimpanBuktiPenanganan(
+		r.Context(),
+		idLaporan,
+		idDishub,
+		&domain.BuktiPenangananReq{
+			CatatanPenanganan: catatan,
+			KondisiPenerangan: kondisi,
+			FotoBukti:         base64.StdEncoding.EncodeToString(data),
+		},
+	)
+	if err != nil {
+		writePenangananError(w, err, "Gagal menyimpan bukti penanganan")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "sukses",
+		"message": hasil.Pesan,
+		"data":    hasil,
+	})
+}
+
+// POST /api/dinas/laporan/{id_laporan}/penanganan/verifikasi
+func (h *LaporanHandler) VerifikasiBuktiPenanganan(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	idDishub, ok := r.Context().Value(middleware.UserIDKey).(int)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "ID Dishub tidak ditemukan dari token")
+		return
+	}
+
+	idLaporan := chi.URLParam(r, "id_laporan")
+
+	var req struct {
+		Hasil   string `json:"hasil"`
+		Catatan string `json:"catatan"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Format request tidak valid")
+		return
+	}
+
+	if err := h.usecase.VerifikasiBuktiPenanganan(
+		r.Context(),
+		idLaporan,
+		idDishub,
+		req.Hasil,
+		req.Catatan,
+	); err != nil {
+		writePenangananError(w, err, "Gagal menyimpan verifikasi bukti")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "sukses",
+		"message": "Verifikasi bukti penanganan tersimpan",
+	})
+}
+
+func writePenangananError(w http.ResponseWriter, err error, fallback string) {
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeJSONError(w, http.StatusNotFound, "Laporan tidak ditemukan")
+		return
+	}
+
+	message := err.Error()
+	switch {
+	case strings.Contains(message, "wajib"),
+		strings.Contains(message, "minimal"),
+		strings.Contains(message, "maksimal"),
+		strings.Contains(message, "tidak valid"),
+		strings.Contains(message, "harus berstatus"),
+		strings.Contains(message, "tidak dapat"),
+		strings.Contains(message, "tidak dapat diunggah"):
+		writeJSONError(w, http.StatusBadRequest, message)
+	default:
+		log.Printf("%s: %v", fallback, err)
+		writeJSONError(w, http.StatusInternalServerError, fallback)
+	}
 }
 
 // Helper untuk respons error JSON.

@@ -17,6 +17,34 @@ func NewLaporanRepository(db *pgxpool.Pool) *LaporanRepository {
 	}
 }
 
+// EnsureSchema menambahkan kolom penanganan Dishub pada tabel laporan.
+// Aman dijalankan berulang kali (IF NOT EXISTS).
+func (r *LaporanRepository) EnsureSchema(ctx context.Context) error {
+	statements := []string{
+		`ALTER TABLE laporan ADD COLUMN IF NOT EXISTS status_penanganan text`,
+		`ALTER TABLE laporan ADD COLUMN IF NOT EXISTS kondisi_penerangan text`,
+		`ALTER TABLE laporan ADD COLUMN IF NOT EXISTS catatan_penanganan text`,
+		`ALTER TABLE laporan ADD COLUMN IF NOT EXISTS foto_bukti text`,
+		`ALTER TABLE laporan ADD COLUMN IF NOT EXISTS tanggal_penanganan timestamptz`,
+		// Isi status penanganan untuk laporan lama agar dashboard Dishub konsisten.
+		`UPDATE laporan
+		 SET status_penanganan = CASE
+		     WHEN status = 'diterima' THEN 'perlu_penanganan'
+		     WHEN status = 'diproses' THEN 'dalam_penanganan'
+		     WHEN status = 'selesai' THEN 'selesai_ditangani'
+		     ELSE NULL
+		 END
+		 WHERE status_penanganan IS NULL`,
+	}
+
+	for _, statement := range statements {
+		if _, err := r.db.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Membuat laporan dan progres awal dalam satu transaksi.
 func (r *LaporanRepository) CreateWithProgress(
 	ctx context.Context,
@@ -112,6 +140,11 @@ func (r *LaporanRepository) GetByWargaID(
 			tingkat_kegelapan,
 			deskripsi,
 			status,
+			COALESCE(status_penanganan, '') AS status_penanganan,
+			COALESCE(kondisi_penerangan, '') AS kondisi_penerangan,
+			COALESCE(catatan_penanganan, '') AS catatan_penanganan,
+			COALESCE(foto_bukti, '') AS foto_bukti,
+			tanggal_penanganan,
 			tanggal_laporan,
 			updated_at
 		FROM laporan
@@ -141,6 +174,11 @@ func (r *LaporanRepository) GetByWargaID(
 			&laporan.TingkatKegelapan,
 			&laporan.Deskripsi,
 			&laporan.Status,
+			&laporan.StatusPenanganan,
+			&laporan.KondisiPenerangan,
+			&laporan.CatatanPenanganan,
+			&laporan.FotoBukti,
+			&laporan.TanggalPenanganan,
 			&laporan.TanggalLaporan,
 			&laporan.UpdatedAt,
 		)
@@ -148,6 +186,7 @@ func (r *LaporanRepository) GetByWargaID(
 			return nil, err
 		}
 
+		laporan.FotoBuktiURL = laporan.FotoBukti
 		laporans = append(laporans, laporan)
 	}
 
@@ -165,7 +204,13 @@ func (r *LaporanRepository) GetByID(
 	query := `
 		SELECT id_laporan, id_warga, foto, latitude, longitude,
 		       keterangan_lokasi, kategori, tingkat_kegelapan, deskripsi,
-		       status, tanggal_laporan, updated_at
+		       status,
+		       COALESCE(status_penanganan, ''),
+		       COALESCE(kondisi_penerangan, ''),
+		       COALESCE(catatan_penanganan, ''),
+		       COALESCE(foto_bukti, ''),
+		       tanggal_penanganan,
+		       tanggal_laporan, updated_at
 		FROM laporan
 		WHERE id_laporan = $1
 	`
@@ -175,11 +220,18 @@ func (r *LaporanRepository) GetByID(
 		&laporan.IDLaporan, &laporan.IDWarga, &laporan.Foto,
 		&laporan.Latitude, &laporan.Longitude, &laporan.KeteranganLokasi,
 		&laporan.Kategori, &laporan.TingkatKegelapan, &laporan.Deskripsi,
-		&laporan.Status, &laporan.TanggalLaporan, &laporan.UpdatedAt,
+		&laporan.Status,
+		&laporan.StatusPenanganan,
+		&laporan.KondisiPenerangan,
+		&laporan.CatatanPenanganan,
+		&laporan.FotoBukti,
+		&laporan.TanggalPenanganan,
+		&laporan.TanggalLaporan, &laporan.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
+	laporan.FotoBuktiURL = laporan.FotoBukti
 	return &laporan, nil
 }
 
@@ -200,6 +252,11 @@ func (r *LaporanRepository) GetByIDAndWargaID(
 			tingkat_kegelapan,
 			deskripsi,
 			status,
+			COALESCE(status_penanganan, '') AS status_penanganan,
+			COALESCE(kondisi_penerangan, '') AS kondisi_penerangan,
+			COALESCE(catatan_penanganan, '') AS catatan_penanganan,
+			COALESCE(foto_bukti, '') AS foto_bukti,
+			tanggal_penanganan,
 			tanggal_laporan,
 			updated_at
 		FROM laporan
@@ -225,6 +282,11 @@ func (r *LaporanRepository) GetByIDAndWargaID(
 		&laporan.TingkatKegelapan,
 		&laporan.Deskripsi,
 		&laporan.Status,
+		&laporan.StatusPenanganan,
+		&laporan.KondisiPenerangan,
+		&laporan.CatatanPenanganan,
+		&laporan.FotoBukti,
+		&laporan.TanggalPenanganan,
 		&laporan.TanggalLaporan,
 		&laporan.UpdatedAt,
 	)
@@ -232,6 +294,7 @@ func (r *LaporanRepository) GetByIDAndWargaID(
 		return nil, err
 	}
 
+	laporan.FotoBuktiURL = laporan.FotoBukti
 	return &laporan, nil
 }
 
@@ -248,6 +311,11 @@ func (r *LaporanRepository) GetAll(ctx context.Context) ([]domain.Laporan, error
 			tingkat_kegelapan,
 			deskripsi,
 			status,
+			COALESCE(status_penanganan, '') AS status_penanganan,
+			COALESCE(kondisi_penerangan, '') AS kondisi_penerangan,
+			COALESCE(catatan_penanganan, '') AS catatan_penanganan,
+			COALESCE(foto_bukti, '') AS foto_bukti,
+			tanggal_penanganan,
 			tanggal_laporan,
 			updated_at
 		FROM laporan
@@ -276,6 +344,11 @@ func (r *LaporanRepository) GetAll(ctx context.Context) ([]domain.Laporan, error
 			&laporan.TingkatKegelapan,
 			&laporan.Deskripsi,
 			&laporan.Status,
+			&laporan.StatusPenanganan,
+			&laporan.KondisiPenerangan,
+			&laporan.CatatanPenanganan,
+			&laporan.FotoBukti,
+			&laporan.TanggalPenanganan,
 			&laporan.TanggalLaporan,
 			&laporan.UpdatedAt,
 		)
@@ -283,6 +356,7 @@ func (r *LaporanRepository) GetAll(ctx context.Context) ([]domain.Laporan, error
 			return nil, err
 		}
 
+		laporan.FotoBuktiURL = laporan.FotoBukti
 		laporans = append(laporans, laporan)
 	}
 
@@ -344,6 +418,15 @@ func (r *LaporanRepository) UpdateStatusWithProgress(
 	_, err = tx.Exec(ctx, `
         UPDATE laporan
         SET status = $1,
+            status_penanganan = CASE
+                WHEN $1 = 'diproses' THEN 'dalam_penanganan'
+                WHEN $1 = 'selesai' THEN 'selesai_ditangani'
+                ELSE status_penanganan
+            END,
+            tanggal_penanganan = CASE
+                WHEN $1 IN ('diproses', 'selesai') THEN COALESCE(tanggal_penanganan, NOW())
+                ELSE tanggal_penanganan
+            END,
             updated_at = NOW()
         WHERE id_laporan = $2
     `, status, idLaporan)
@@ -361,6 +444,225 @@ func (r *LaporanRepository) UpdateStatusWithProgress(
         )
         VALUES ($1, $2, $3, $4)
     `, idLaporan, idDishub, judul, deskripsi)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+// MulaiPenanganan mengubah laporan yang sudah diterima menjadi dalam penanganan.
+func (r *LaporanRepository) MulaiPenanganan(
+	ctx context.Context,
+	idLaporan string,
+	idDishub int,
+) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	var statusPenanganan *string
+	err = tx.QueryRow(ctx, `
+		SELECT status, status_penanganan
+		FROM laporan
+		WHERE id_laporan = $1
+		FOR UPDATE
+	`, idLaporan).Scan(&status, &statusPenanganan)
+	if err != nil {
+		return err
+	}
+
+	penanganan := ""
+	if statusPenanganan != nil {
+		penanganan = *statusPenanganan
+	}
+
+	if status != "diterima" {
+		return fmt.Errorf("laporan harus berstatus diterima, status sekarang: %s", status)
+	}
+	if penanganan != "" && penanganan != "perlu_penanganan" && penanganan != "dalam_penanganan" {
+		return fmt.Errorf("penanganan tidak dapat dimulai dari status %s", penanganan)
+	}
+
+	_, err = tx.Exec(ctx, `
+		UPDATE laporan
+		SET status = 'diproses',
+		    status_penanganan = 'dalam_penanganan',
+		    tanggal_penanganan = COALESCE(tanggal_penanganan, NOW()),
+		    updated_at = NOW()
+		WHERE id_laporan = $1
+	`, idLaporan)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO progres_laporan (
+			id_laporan,
+			id_dinas_perhubungan,
+			judul,
+			deskripsi
+		)
+		VALUES ($1, $2, $3, $4)
+	`, idLaporan, idDishub,
+		"Penanganan dimulai",
+		"Petugas Dishub mulai menangani laporan ini.",
+	)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+// SimpanBuktiPenanganan menyimpan catatan dan foto bukti perbaikan.
+// Status laporan tetap diproses sampai hasil validasi AI disimpan.
+func (r *LaporanRepository) SimpanBuktiPenanganan(
+	ctx context.Context,
+	idLaporan string,
+	idDishub int,
+	catatan string,
+	kondisi string,
+	foto string,
+) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	var statusPenanganan *string
+	err = tx.QueryRow(ctx, `
+		SELECT status, status_penanganan
+		FROM laporan
+		WHERE id_laporan = $1
+		FOR UPDATE
+	`, idLaporan).Scan(&status, &statusPenanganan)
+	if err != nil {
+		return err
+	}
+
+	penanganan := ""
+	if statusPenanganan != nil {
+		penanganan = *statusPenanganan
+	}
+
+	if status != "diproses" {
+		return fmt.Errorf("laporan harus berstatus diproses, status sekarang: %s", status)
+	}
+	if penanganan != "dalam_penanganan" && penanganan != "menunggu_verifikasi" {
+		return fmt.Errorf("bukti tidak dapat diunggah pada status penanganan %s", penanganan)
+	}
+
+	_, err = tx.Exec(ctx, `
+		UPDATE laporan
+		SET status_penanganan = 'menunggu_verifikasi',
+		    kondisi_penerangan = $2,
+		    catatan_penanganan = $3,
+		    foto_bukti = $4,
+		    updated_at = NOW()
+		WHERE id_laporan = $1
+	`, idLaporan, kondisi, catatan, foto)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO progres_laporan (
+			id_laporan,
+			id_dinas_perhubungan,
+			judul,
+			deskripsi,
+			foto_url
+		)
+		VALUES ($1, $2, $3, $4, $5)
+	`, idLaporan, idDishub,
+		"Bukti perbaikan diunggah",
+		catatan,
+		foto,
+	)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+// SelesaikanPenanganan menyimpan hasil validasi bukti perbaikan.
+// selesai=true menutup laporan menjadi selesai ditangani.
+func (r *LaporanRepository) SelesaikanPenanganan(
+	ctx context.Context,
+	idLaporan string,
+	idDishub int,
+	selesai bool,
+	catatan string,
+) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	err = tx.QueryRow(ctx, `
+		SELECT status
+		FROM laporan
+		WHERE id_laporan = $1
+		FOR UPDATE
+	`, idLaporan).Scan(&status)
+	if err != nil {
+		return err
+	}
+	if status != "diproses" && status != "selesai" {
+		return fmt.Errorf("laporan harus berstatus diproses, status sekarang: %s", status)
+	}
+
+	if selesai {
+		_, err = tx.Exec(ctx, `
+			UPDATE laporan
+			SET status = 'selesai',
+			    status_penanganan = 'selesai_ditangani',
+			    tanggal_penanganan = COALESCE(tanggal_penanganan, NOW()),
+			    updated_at = NOW()
+			WHERE id_laporan = $1
+		`, idLaporan)
+	} else {
+		_, err = tx.Exec(ctx, `
+			UPDATE laporan
+			SET status_penanganan = 'menunggu_verifikasi',
+			    updated_at = NOW()
+			WHERE id_laporan = $1
+		`, idLaporan)
+	}
+	if err != nil {
+		return err
+	}
+
+	judul := "Bukti perbaikan belum tervalidasi"
+	if selesai {
+		judul = "Selesai ditangani"
+	}
+	if catatan == "" {
+		if selesai {
+			catatan = "Bukti perbaikan lolos validasi AI. Penerangan jalan sudah ditangani."
+		} else {
+			catatan = "Bukti perbaikan belum lolos validasi AI. Silakan unggah bukti baru."
+		}
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO progres_laporan (
+			id_laporan,
+			id_dinas_perhubungan,
+			judul,
+			deskripsi
+		)
+		VALUES ($1, $2, $3, $4)
+	`, idLaporan, idDishub, judul, catatan)
 	if err != nil {
 		return err
 	}

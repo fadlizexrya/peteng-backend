@@ -182,6 +182,7 @@ func (r *ValidasiAIRepository) SimpanHasilMock(
 	_, err = tx.Exec(ctx, `
 		UPDATE laporan
 		SET status = $1,
+		    status_penanganan = CASE WHEN $1 = 'diterima' THEN 'perlu_penanganan' ELSE NULL END,
 		    updated_at = NOW()
 		WHERE id_laporan = $2
 	`, statusAkhir, idLaporan)
@@ -296,6 +297,7 @@ func (r *ValidasiAIRepository) SimpanHasilAI(
 	_, err = tx.Exec(ctx, `
 		UPDATE laporan
 		SET status = $1,
+		    status_penanganan = CASE WHEN $1 = 'diterima' THEN 'perlu_penanganan' ELSE NULL END,
 		    updated_at = NOW()
 		WHERE id_laporan = $2
 	`, statusAkhir, idLaporan)

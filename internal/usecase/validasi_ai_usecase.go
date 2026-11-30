@@ -12,6 +12,7 @@ import (
 type ValidasiAIUsecase struct {
 	repo     *repository.ValidasiAIRepository
 	aiClient AIServiceClient
+	notifier *NotifikasiUsecase
 }
 
 func NewValidasiAIUsecase(
@@ -19,6 +20,11 @@ func NewValidasiAIUsecase(
 	aiClient AIServiceClient,
 ) *ValidasiAIUsecase {
 	return &ValidasiAIUsecase{repo: repo, aiClient: aiClient}
+}
+
+// SetNotifier memasang pengirim notifikasi push untuk perubahan status.
+func (u *ValidasiAIUsecase) SetNotifier(n *NotifikasiUsecase) {
+	u.notifier = n
 }
 
 func (u *ValidasiAIUsecase) ProsesValidasiAI(
@@ -45,6 +51,9 @@ func (u *ValidasiAIUsecase) ProsesValidasiAI(
 	if err := u.repo.MulaiValidasi(ctx, idLaporan); err != nil {
 		return err
 	}
+	u.notifier.KirimStatusLaporan(idLaporan, "diproses_ai")
+
+	statusAkhir := "ditolak"
 	proses := func() error {
 		imageBytes, contentType, err := DecodeStoredPhoto(laporan.Foto)
 		if err != nil {
@@ -64,12 +73,16 @@ func (u *ValidasiAIUsecase) ProsesValidasiAI(
 		if err := normalizeAIResponse(hasil); err != nil {
 			return err
 		}
+		if hasil.Data.HasilValidasi == "valid" {
+			statusAkhir = "diterima"
+		}
 		hasil.Data.HasilJSON = responseJSON
 		return u.repo.SimpanHasilAI(ctx, idLaporan, hasil)
 	}
 	if err := proses(); err != nil {
 		return u.gagalValidasi(ctx, idLaporan, err)
 	}
+	u.notifier.KirimStatusLaporan(idLaporan, statusAkhir)
 	return nil
 }
 
@@ -80,6 +93,7 @@ func (u *ValidasiAIUsecase) gagalValidasi(ctx context.Context, idLaporan string,
 	if err := u.repo.TandaiGagal(ctx, idLaporan, cause.Error()); err != nil {
 		return errors.Join(cause, err)
 	}
+	u.notifier.KirimStatusLaporan(idLaporan, "gagal_validasi")
 	return cause
 }
 
@@ -173,7 +187,11 @@ func (u *ValidasiAIUsecase) MulaiValidasi(
 		return errors.New("id laporan wajib diisi")
 	}
 
-	return u.repo.MulaiValidasi(ctx, idLaporan)
+	if err := u.repo.MulaiValidasi(ctx, idLaporan); err != nil {
+		return err
+	}
+	u.notifier.KirimStatusLaporan(idLaporan, "diproses_ai")
+	return nil
 }
 
 // Simulasi ini hanya untuk pengembangan dan pengujian.
@@ -207,7 +225,16 @@ func (u *ValidasiAIUsecase) SimpanHasilMock(
 		return errors.New("catatan wajib diisi")
 	}
 
-	return u.repo.SimpanHasilMock(ctx, idLaporan, req)
+	if err := u.repo.SimpanHasilMock(ctx, idLaporan, req); err != nil {
+		return err
+	}
+
+	statusAkhir := "ditolak"
+	if req.HasilValidasi == "valid" {
+		statusAkhir = "diterima"
+	}
+	u.notifier.KirimStatusLaporan(idLaporan, statusAkhir)
+	return nil
 }
 
 func (u *ValidasiAIUsecase) TandaiGagal(ctx context.Context, idLaporan, alasan string) error {
