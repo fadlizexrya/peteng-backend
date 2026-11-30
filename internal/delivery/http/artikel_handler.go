@@ -32,12 +32,51 @@ func (h *ArtikelHandler) GetAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Lengkapi URL foto dengan host permintaan agar bisa langsung dipakai
+	// aplikasi mobile maupun dashboard.
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	base := scheme + "://" + r.Host
+	for i := range items {
+		if items[i].GambarSebelum != "" {
+			items[i].GambarSebelum = base + items[i].GambarSebelum
+		}
+		if items[i].Gambar != "" {
+			items[i].Gambar = base + items[i].Gambar
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":  "sukses",
 		"message": "Informasi jalan berhasil diambil",
 		"data":    items,
 	})
+}
+
+// GET /api/artikel/{id_artikel}/foto?jenis=sebelum|sesudah
+func (h *ArtikelHandler) GetFoto(w http.ResponseWriter, r *http.Request) {
+	idArtikel := chi.URLParam(r, "id_artikel")
+	jenis := strings.TrimSpace(r.URL.Query().Get("jenis"))
+	if jenis == "" {
+		jenis = "sesudah"
+	}
+
+	data, contentType, err := h.usecase.AmbilFoto(r.Context(), idArtikel, jenis)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSONError(w, http.StatusNotFound, "Artikel tidak ditemukan")
+			return
+		}
+		writeJSONError(w, http.StatusNotFound, "Foto artikel tidak tersedia")
+		return
+	}
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	_, _ = w.Write(data)
 }
 
 // POST /api/dinas/artikel

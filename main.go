@@ -148,6 +148,9 @@ func main() {
 	artikelUsecase.SetNotifier(notifikasiUsecase)
 	artikelHandler := deliveryHttp.NewArtikelHandler(artikelUsecase)
 
+	// Publikasi artikel perbaikan memakai laporan + artikel sekaligus.
+	laporanUsecase.SetArtikelRepo(artikelRepo)
+
 	// SETUP LOKASI
 	lokasiRepo := repository.NewLokasiRepository(db)
 	ruasJalanRepo := repository.NewRuasJalanRepository(db)
@@ -271,6 +274,11 @@ func main() {
 	r.Get(
 		"/api/artikel",
 		artikelHandler.GetAll,
+	)
+
+	r.Get(
+		"/api/artikel/{id_artikel}/foto",
+		artikelHandler.GetFoto,
 	)
 
 	// PROTECTED ROUTES WARGA
@@ -398,6 +406,12 @@ func main() {
 		r.Post(
 			"/laporan/{id_laporan}/penanganan/verifikasi",
 			laporanHandler.VerifikasiBuktiPenanganan,
+		)
+
+		// Publikasi artikel perbaikan dari laporan yang sudah selesai.
+		r.Post(
+			"/laporan/{id_laporan}/publikasi",
+			laporanHandler.PublikasikanPerbaikan,
 		)
 
 		// Artikel / informasi jalan Dishub.

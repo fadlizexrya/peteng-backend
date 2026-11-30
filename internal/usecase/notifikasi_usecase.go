@@ -163,23 +163,40 @@ func (u *NotifikasiUsecase) KirimArtikelBaru(idArtikel, judul string) {
 	}()
 }
 
-// KirimPerbaikanSelesai mengabari pemilik laporan sekaligus warga lain
-// bahwa sebuah titik penerangan sudah selesai ditangani.
+// KirimPerbaikanSelesai mengabari pemilik laporan bahwa titik penerangan
+// yang dilaporkannya sudah selesai ditangani. Warga lain baru diberi tahu
+// saat artikel perbaikan dipublikasikan.
 func (u *NotifikasiUsecase) KirimPerbaikanSelesai(idLaporan, lokasi string) {
 	if !u.Aktif() || strings.TrimSpace(idLaporan) == "" {
 		return
 	}
-
-	// Pemilik laporan menerima notifikasi status seperti biasa.
 	u.KirimStatusLaporan(idLaporan, "selesai")
+}
+
+// KirimArtikelPerbaikan menyiarkan artikel perbaikan yang baru diterbitkan
+// ke seluruh warga, termasuk pelapor (pelapor juga warga).
+func (u *NotifikasiUsecase) KirimArtikelPerbaikan(
+	idArtikel string,
+	idLaporan string,
+	judul string,
+	lokasi string,
+) {
+	if !u.Aktif() {
+		return
+	}
+
+	judul = strings.TrimSpace(judul)
+	if judul == "" {
+		judul = "Perbaikan penerangan jalan"
+	}
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 
-		tokens, err := u.repo.AmbilTokenLain(ctx, idLaporan)
+		tokens, err := u.repo.AmbilSemuaToken(ctx)
 		if err != nil {
-			log.Printf("notifikasi: gagal mengambil token warga lain: %v", err)
+			log.Printf("notifikasi: gagal mengambil token warga: %v", err)
 			return
 		}
 		if len(tokens) == 0 {
@@ -187,16 +204,17 @@ func (u *NotifikasiUsecase) KirimPerbaikanSelesai(idLaporan, lokasi string) {
 		}
 
 		lokasi = strings.TrimSpace(lokasi)
-		isi := "Satu titik penerangan jalan yang dilaporkan warga sudah selesai diperbaiki."
+		isi := "Artikel perbaikan penerangan jalan sudah terbit."
 		if lokasi != "" {
-			isi = "Perbaikan penerangan jalan di " + lokasi + " sudah selesai. Terima kasih atas partisipasi warga."
+			isi = "Perbaikan penerangan jalan di " + lokasi + " sudah terbit di aplikasi PETENG."
 		}
 
 		u.kirimKeBanyakToken(ctx, tokens, notifikasi.Pesan{
-			Title: "Perbaikan jalan selesai",
-			Body:  isi,
+			Title: "Artikel perbaikan terbit",
+			Body:  judul + ". " + isi,
 			Data: map[string]string{
-				"tipe":       "perbaikan",
+				"tipe":       "artikel",
+				"id_artikel": idArtikel,
 				"id_laporan": idLaporan,
 			},
 		})

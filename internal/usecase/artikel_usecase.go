@@ -38,6 +38,27 @@ func (u *ArtikelUsecase) BuatArtikel(
 	idDishub int,
 	req *domain.ArtikelReq,
 ) (*domain.Artikel, error) {
+	normal, err := normalisasiArtikelReq(req)
+	if err != nil {
+		return nil, err
+	}
+
+	item, err := u.repo.Create(ctx, idDishub, normal)
+	if err != nil {
+		return nil, err
+	}
+
+	if u.notifier != nil {
+		u.notifier.KirimArtikelBaru(item.IDArtikel, item.Judul)
+	}
+
+	return item, nil
+}
+
+// normalisasiArtikelReq memvalidasi dan merapikan isian artikel.
+func normalisasiArtikelReq(
+	req *domain.ArtikelReq,
+) (*domain.ArtikelReq, error) {
 	if req == nil {
 		return nil, errors.New("data artikel wajib diisi")
 	}
@@ -79,22 +100,13 @@ func (u *ArtikelUsecase) BuatArtikel(
 		return nil, errors.New("tautan sumber harus diawali http:// atau https://")
 	}
 
-	item, err := u.repo.Create(ctx, idDishub, &domain.ArtikelReq{
+	return &domain.ArtikelReq{
 		Judul:     judul,
 		Kategori:  kategori,
 		Lokasi:    lokasi,
 		Isi:       isi,
 		SumberURL: sumberURL,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if u.notifier != nil {
-		u.notifier.KirimArtikelBaru(item.IDArtikel, item.Judul)
-	}
-
-	return item, nil
+	}, nil
 }
 
 func (u *ArtikelUsecase) HapusArtikel(
@@ -105,4 +117,24 @@ func (u *ArtikelUsecase) HapusArtikel(
 		return errors.New("ID artikel wajib diisi")
 	}
 	return u.repo.Delete(ctx, idArtikel)
+}
+
+// AmbilFoto mengembalikan byte foto perbaikan untuk disajikan sebagai gambar.
+func (u *ArtikelUsecase) AmbilFoto(
+	ctx context.Context,
+	idArtikel string,
+	jenis string,
+) ([]byte, string, error) {
+	if jenis != "sebelum" && jenis != "sesudah" {
+		return nil, "", errors.New("jenis foto harus sebelum atau sesudah")
+	}
+
+	foto, err := u.repo.AmbilFoto(ctx, idArtikel, jenis)
+	if err != nil {
+		return nil, "", err
+	}
+	if strings.TrimSpace(foto) == "" {
+		return nil, "", errors.New("foto artikel tidak tersedia")
+	}
+	return DecodeStoredPhoto(foto)
 }

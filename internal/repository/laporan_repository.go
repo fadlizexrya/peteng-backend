@@ -146,7 +146,11 @@ func (r *LaporanRepository) GetByWargaID(
 			COALESCE(foto_bukti, '') AS foto_bukti,
 			tanggal_penanganan,
 			tanggal_laporan,
-			updated_at
+			updated_at,
+			COALESCE((
+				SELECT a.id_artikel FROM artikel a
+				WHERE a.id_laporan = laporan.id_laporan::text
+			), '') AS id_artikel
 		FROM laporan
 		WHERE id_warga = $1
 		ORDER BY tanggal_laporan DESC
@@ -181,12 +185,14 @@ func (r *LaporanRepository) GetByWargaID(
 			&laporan.TanggalPenanganan,
 			&laporan.TanggalLaporan,
 			&laporan.UpdatedAt,
+			&laporan.IDArtikel,
 		)
 		if err != nil {
 			return nil, err
 		}
 
 		laporan.FotoBuktiURL = laporan.FotoBukti
+		laporan.SudahDipublikasikan = laporan.IDArtikel != ""
 		laporans = append(laporans, laporan)
 	}
 
@@ -210,7 +216,11 @@ func (r *LaporanRepository) GetByID(
 		       COALESCE(catatan_penanganan, ''),
 		       COALESCE(foto_bukti, ''),
 		       tanggal_penanganan,
-		       tanggal_laporan, updated_at
+		       tanggal_laporan, updated_at,
+		       COALESCE((
+		           SELECT a.id_artikel FROM artikel a
+		           WHERE a.id_laporan = laporan.id_laporan::text
+		       ), '') AS id_artikel
 		FROM laporan
 		WHERE id_laporan = $1
 	`
@@ -227,11 +237,13 @@ func (r *LaporanRepository) GetByID(
 		&laporan.FotoBukti,
 		&laporan.TanggalPenanganan,
 		&laporan.TanggalLaporan, &laporan.UpdatedAt,
+		&laporan.IDArtikel,
 	)
 	if err != nil {
 		return nil, err
 	}
 	laporan.FotoBuktiURL = laporan.FotoBukti
+	laporan.SudahDipublikasikan = laporan.IDArtikel != ""
 	return &laporan, nil
 }
 
@@ -258,7 +270,11 @@ func (r *LaporanRepository) GetByIDAndWargaID(
 			COALESCE(foto_bukti, '') AS foto_bukti,
 			tanggal_penanganan,
 			tanggal_laporan,
-			updated_at
+			updated_at,
+			COALESCE((
+				SELECT a.id_artikel FROM artikel a
+				WHERE a.id_laporan = laporan.id_laporan::text
+			), '') AS id_artikel
 		FROM laporan
 		WHERE id_laporan = $1
 		  AND id_warga = $2
@@ -289,12 +305,14 @@ func (r *LaporanRepository) GetByIDAndWargaID(
 		&laporan.TanggalPenanganan,
 		&laporan.TanggalLaporan,
 		&laporan.UpdatedAt,
+		&laporan.IDArtikel,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	laporan.FotoBuktiURL = laporan.FotoBukti
+	laporan.SudahDipublikasikan = laporan.IDArtikel != ""
 	return &laporan, nil
 }
 
@@ -317,7 +335,11 @@ func (r *LaporanRepository) GetAll(ctx context.Context) ([]domain.Laporan, error
 			COALESCE(foto_bukti, '') AS foto_bukti,
 			tanggal_penanganan,
 			tanggal_laporan,
-			updated_at
+			updated_at,
+			COALESCE((
+				SELECT a.id_artikel FROM artikel a
+				WHERE a.id_laporan = laporan.id_laporan::text
+			), '') AS id_artikel
 		FROM laporan
 		ORDER BY tanggal_laporan DESC
 	`
@@ -351,12 +373,14 @@ func (r *LaporanRepository) GetAll(ctx context.Context) ([]domain.Laporan, error
 			&laporan.TanggalPenanganan,
 			&laporan.TanggalLaporan,
 			&laporan.UpdatedAt,
+			&laporan.IDArtikel,
 		)
 		if err != nil {
 			return nil, err
 		}
 
 		laporan.FotoBuktiURL = laporan.FotoBukti
+		laporan.SudahDipublikasikan = laporan.IDArtikel != ""
 		laporans = append(laporans, laporan)
 	}
 

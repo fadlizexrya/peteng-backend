@@ -2,15 +2,18 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"peteng-backend/internal/domain"
 )
 
-// ArtikelRepository menyimpan informasi jalan yang diterbitkan Dishub.
+// ArtikelRepository menyimpan artikel perbaikan yang diterbitkan Dishub
+// dari laporan warga yang sudah selesai ditangani.
 type ArtikelRepository struct {
 	db *pgxpool.Pool
 }
@@ -21,8 +24,8 @@ func NewArtikelRepository(db *pgxpool.Pool) *ArtikelRepository {
 
 // EnsureSchema membuat tabel artikel kalau belum ada. Aman dijalankan berulang.
 func (r *ArtikelRepository) EnsureSchema(ctx context.Context) error {
-	_, err := r.db.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS artikel (
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS artikel (
 			id_artikel text PRIMARY KEY,
 			id_dinas_perhubungan integer,
 			judul text NOT NULL,
@@ -32,25 +35,47 @@ func (r *ArtikelRepository) EnsureSchema(ctx context.Context) error {
 			sumber_url text NOT NULL DEFAULT '',
 			tanggal_terbit timestamptz NOT NULL DEFAULT NOW(),
 			created_at timestamptz NOT NULL DEFAULT NOW()
-		)
-	`)
-	return err
+		)`,
+		// Artikel perbaikan selalu terhubung ke satu laporan warga.
+		`ALTER TABLE artikel ADD COLUMN IF NOT EXISTS id_laporan text`,
+		// Satu laporan hanya boleh dipublikasikan satu kali. Nilai NULL boleh
+		// berulang sehingga artikel lama tanpa laporan tetap aman.
+		`CREATE UNIQUE INDEX IF NOT EXISTS artikel_id_laporan_key
+			ON artikel (id_laporan)`,
+	}
+
+	for _, statement := range statements {
+		if _, err := r.db.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
+const artikelSelect = `
+	SELECT
+		a.id_artikel,
+		a.id_dinas_perhubungan,
+		COALESCE(a.id_laporan, '') AS id_laporan,
+		a.judul,
+		a.kategori,
+		a.lokasi,
+		a.isi,
+		a.sumber_url,
+		a.tanggal_terbit,
+		a.created_at,
+		COALESCE(l.foto, '') <> '' AS ada_sebelum,
+		COALESCE(l.foto_bukti, '') <> '' AS ada_sesudah
+	FROM artikel a
+	JOIN laporan l ON l.id_laporan::text = a.id_laporan
+`
+
+// GetAll mengembalikan artikel perbaikan yang sudah dipublikasikan, lengkap
+// dengan penanda ketersediaan foto sebelum dan sesudah perbaikan.
 func (r *ArtikelRepository) GetAll(ctx context.Context) ([]domain.Artikel, error) {
-	rows, err := r.db.Query(ctx, `
-		SELECT
-			id_artikel,
-			id_dinas_perhubungan,
-			judul,
-			kategori,
-			lokasi,
-			isi,
-			sumber_url,
-			tanggal_terbit,
-			created_at
-		FROM artikel
-		ORDER BY tanggal_terbit DESC
+	rows, err := r.db.Query(ctx, artikelSelect+`
+		WHERE a.id_laporan IS NOT NULL
+		ORDER BY a.tanggal_terbit DESC
 	`)
 	if err != nil {
 		return nil, err
@@ -59,29 +84,17 @@ func (r *ArtikelRepository) GetAll(ctx context.Context) ([]domain.Artikel, error
 
 	items := make([]domain.Artikel, 0)
 	for rows.Next() {
-		var item domain.Artikel
-		var idDishub *int
-		if err := rows.Scan(
-			&item.IDArtikel,
-			&idDishub,
-			&item.Judul,
-			&item.Kategori,
-			&item.Lokasi,
-			&item.Isi,
-			&item.SumberURL,
-			&item.TanggalTerbit,
-			&item.CreatedAt,
-		); err != nil {
+		item, err := scanArtikel(rows)
+		if err != nil {
 			return nil, err
 		}
-		item.IDDishub = idDishub
-		item.Sumber = sumberArtikel(item)
-		item.Perbaikan = false
-		items = append(items, item)
+		items = append(items, *item)
 	}
 	return items, rows.Err()
 }
 
+// Create menyimpan artikel manual lama. Artikel manual tidak lagi tampil di
+// aplikasi warga karena tab Artikel hanya menampilkan artikel perbaikan.
 func (r *ArtikelRepository) Create(
 	ctx context.Context,
 	idDishub int,
@@ -126,9 +139,152 @@ func (r *ArtikelRepository) Create(
 	return item, nil
 }
 
+// CreateRepair membuat artikel perbaikan dari laporan. Bila laporan sudah
+// pernah dipublikasikan, artikel lama dikembalikan dengan created=false
+// sehingga endpoint bersifat idempoten.
+func (r *ArtikelRepository) CreateRepair(
+	ctx context.Context,
+	idDishub int,
+	idLaporan string,
+	req *domain.ArtikelReq,
+) (*domain.Artikel, bool, error) {
+	var idBaru string
+	err := r.db.QueryRow(ctx, `
+		INSERT INTO artikel (
+			id_artikel,
+			id_dinas_perhubungan,
+			id_laporan,
+			judul,
+			kategori,
+			lokasi,
+			isi,
+			sumber_url
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (id_laporan) DO NOTHING
+		RETURNING id_artikel
+	`,
+		fmt.Sprintf("ART-%d", time.Now().UnixNano()),
+		idDishub,
+		idLaporan,
+		req.Judul,
+		req.Kategori,
+		req.Lokasi,
+		req.Isi,
+		req.SumberURL,
+	).Scan(&idBaru)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		item, err := r.GetByLaporanID(ctx, idLaporan)
+		return item, false, err
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	item, err := r.GetByID(ctx, idBaru)
+	return item, true, err
+}
+
+// GetByID mengambil satu artikel perbaikan.
+func (r *ArtikelRepository) GetByID(
+	ctx context.Context,
+	idArtikel string,
+) (*domain.Artikel, error) {
+	row := r.db.QueryRow(ctx, artikelSelect+`
+		WHERE a.id_artikel = $1
+	`, idArtikel)
+	return scanArtikel(row)
+}
+
+// GetByLaporanID mengambil artikel perbaikan milik satu laporan.
+func (r *ArtikelRepository) GetByLaporanID(
+	ctx context.Context,
+	idLaporan string,
+) (*domain.Artikel, error) {
+	row := r.db.QueryRow(ctx, artikelSelect+`
+		WHERE a.id_laporan = $1
+	`, idLaporan)
+	return scanArtikel(row)
+}
+
+// AmbilFoto mengembalikan nilai foto (base64) untuk artikel perbaikan.
+// jenis "sebelum" memakai foto laporan, "sesudah" memakai foto bukti.
+func (r *ArtikelRepository) AmbilFoto(
+	ctx context.Context,
+	idArtikel string,
+	jenis string,
+) (string, error) {
+	kolom := "l.foto_bukti"
+	if jenis == "sebelum" {
+		kolom = "l.foto"
+	}
+
+	var foto string
+	err := r.db.QueryRow(ctx, `
+		SELECT COALESCE(`+kolom+`, '')
+		FROM artikel a
+		JOIN laporan l ON l.id_laporan::text = a.id_laporan
+		WHERE a.id_artikel = $1
+	`, idArtikel).Scan(&foto)
+	if err != nil {
+		return "", err
+	}
+	return foto, nil
+}
+
+// Delete menghapus artikel. Setelah dihapus, laporan terkait bisa
+// dipublikasikan ulang bila diperlukan.
 func (r *ArtikelRepository) Delete(ctx context.Context, idArtikel string) error {
 	_, err := r.db.Exec(ctx, `DELETE FROM artikel WHERE id_artikel = $1`, idArtikel)
 	return err
+}
+
+// rowScanner dipakai agar QueryRow dan Rows bisa memakai pemindaian yang sama.
+type rowScanner interface {
+	Scan(dest ...interface{}) error
+}
+
+func scanArtikel(row rowScanner) (*domain.Artikel, error) {
+	var item domain.Artikel
+	var idDishub *int
+	var adaSebelum bool
+	var adaSesudah bool
+
+	if err := row.Scan(
+		&item.IDArtikel,
+		&idDishub,
+		&item.IDLaporan,
+		&item.Judul,
+		&item.Kategori,
+		&item.Lokasi,
+		&item.Isi,
+		&item.SumberURL,
+		&item.TanggalTerbit,
+		&item.CreatedAt,
+		&adaSebelum,
+		&adaSesudah,
+	); err != nil {
+		return nil, err
+	}
+
+	item.IDDishub = idDishub
+	item.Sumber = sumberArtikel(item)
+	item.Perbaikan = item.IDLaporan != ""
+
+	// URL relatif; handler akan melengkapinya dengan host permintaan.
+	if adaSebelum {
+		item.GambarSebelum = fmt.Sprintf(
+			"/api/artikel/%s/foto?jenis=sebelum", item.IDArtikel,
+		)
+	}
+	if adaSesudah {
+		item.Gambar = fmt.Sprintf(
+			"/api/artikel/%s/foto?jenis=sesudah", item.IDArtikel,
+		)
+	}
+
+	return &item, nil
 }
 
 func sumberArtikel(item domain.Artikel) string {

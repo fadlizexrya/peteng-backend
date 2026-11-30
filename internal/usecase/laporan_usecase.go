@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strings"
 	"time"
 
 	"peteng-backend/internal/domain"
@@ -16,6 +17,7 @@ type LaporanUsecase struct {
 	laporanRepo  *repository.LaporanRepository
 	progresRepo  *repository.ProgresLaporanRepository
 	validasiRepo *repository.ValidasiAIRepository
+	artikelRepo  *repository.ArtikelRepository
 	validasiAI   *ValidasiAIUsecase
 	aiClient     AIServiceClient
 	notifier     *NotifikasiUsecase
@@ -24,6 +26,12 @@ type LaporanUsecase struct {
 // SetNotifier memasang pengirim notifikasi push untuk perubahan status.
 func (u *LaporanUsecase) SetNotifier(n *NotifikasiUsecase) {
 	u.notifier = n
+}
+
+// SetArtikelRepo memasang repositori artikel agar laporan yang selesai bisa
+// dipublikasikan menjadi artikel perbaikan.
+func (u *LaporanUsecase) SetArtikelRepo(repo *repository.ArtikelRepository) {
+	u.artikelRepo = repo
 }
 
 func NewLaporanUsecase(
@@ -246,6 +254,22 @@ func (u *LaporanUsecase) UpdateStatusLaporanDishub(
 		return errors.New("deskripsi progres wajib diisi")
 	}
 
+	// Jalur lama tetap dipertahankan untuk kompatibilitas, tetapi status
+	// selesai tidak boleh ditetapkan manual tanpa bukti perbaikan yang sudah
+	// lolos validasi AI. Penyelesaian normal memakai SimpanBuktiPenanganan.
+	if req.Status == "selesai" {
+		laporan, err := u.laporanRepo.GetByID(ctx, idLaporan)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(laporan.FotoBukti) == "" ||
+			strings.TrimSpace(laporan.StatusPenanganan) != "selesai_ditangani" {
+			return errors.New(
+				"laporan harus memiliki bukti perbaikan yang lolos validasi AI sebelum diselesaikan",
+			)
+		}
+	}
+
 	if err := u.laporanRepo.UpdateStatusWithProgress(
 		ctx,
 		idLaporan,
@@ -397,6 +421,67 @@ func (u *LaporanUsecase) SimpanBuktiPenanganan(
 		StatusPenanganan: "menunggu_verifikasi",
 		Pesan:            alasan,
 	}, nil
+}
+
+// PublikasikanPerbaikan menerbitkan artikel dari laporan yang sudah selesai
+// ditangani dan memiliki foto bukti. Aman dipanggil ulang (idempoten).
+func (u *LaporanUsecase) PublikasikanPerbaikan(
+	ctx context.Context,
+	idLaporan string,
+	idDishub int,
+	req *domain.PublikasiPerbaikanReq,
+) (*domain.Artikel, error) {
+	if u.artikelRepo == nil {
+		return nil, errors.New("publikasi artikel belum tersedia")
+	}
+	if req == nil {
+		return nil, errors.New("data publikasi wajib diisi")
+	}
+
+	laporan, err := u.laporanRepo.GetByID(ctx, idLaporan)
+	if err != nil {
+		return nil, err
+	}
+
+	statusPenanganan := strings.TrimSpace(laporan.StatusPenanganan)
+	if laporan.Status != "selesai" && statusPenanganan != "selesai_ditangani" {
+		return nil, errors.New("laporan harus selesai ditangani sebelum dipublikasikan")
+	}
+	if strings.TrimSpace(laporan.FotoBukti) == "" {
+		return nil, errors.New("foto bukti perbaikan wajib tersedia sebelum publikasi")
+	}
+
+	normal, err := normalisasiArtikelReq(&domain.ArtikelReq{
+		Judul:    req.Judul,
+		Kategori: "PJU",
+		Lokasi:   laporan.KeteranganLokasi,
+		Isi:      req.Isi,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	item, created, err := u.artikelRepo.CreateRepair(
+		ctx,
+		idDishub,
+		idLaporan,
+		normal,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// Notifikasi hanya dikirim sekali, saat artikel benar-benar baru terbit.
+	if created && u.notifier != nil {
+		u.notifier.KirimArtikelPerbaikan(
+			item.IDArtikel,
+			idLaporan,
+			item.Judul,
+			item.Lokasi,
+		)
+	}
+
+	return item, nil
 }
 
 // VerifikasiBuktiPenanganan menjadi jalur manual bila validasi AI perlu

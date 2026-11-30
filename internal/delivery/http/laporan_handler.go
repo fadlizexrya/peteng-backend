@@ -474,6 +474,48 @@ func (h *LaporanHandler) VerifikasiBuktiPenanganan(
 	})
 }
 
+// POST /api/dinas/laporan/{id_laporan}/publikasi
+func (h *LaporanHandler) PublikasikanPerbaikan(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	idDishub, ok := r.Context().Value(middleware.UserIDKey).(int)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "ID Dishub tidak ditemukan dari token")
+		return
+	}
+
+	idLaporan := chi.URLParam(r, "id_laporan")
+	if strings.TrimSpace(idLaporan) == "" {
+		writeJSONError(w, http.StatusBadRequest, "ID laporan wajib diisi")
+		return
+	}
+
+	var req domain.PublikasiPerbaikanReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Format request tidak valid")
+		return
+	}
+
+	item, err := h.usecase.PublikasikanPerbaikan(
+		r.Context(),
+		idLaporan,
+		idDishub,
+		&req,
+	)
+	if err != nil {
+		writePenangananError(w, err, "Gagal mempublikasikan artikel perbaikan")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "sukses",
+		"message": "Artikel perbaikan berhasil dipublikasikan",
+		"data":    item,
+	})
+}
+
 func writePenangananError(w http.ResponseWriter, err error, fallback string) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeJSONError(w, http.StatusNotFound, "Laporan tidak ditemukan")
@@ -487,6 +529,7 @@ func writePenangananError(w http.ResponseWriter, err error, fallback string) {
 		strings.Contains(message, "maksimal"),
 		strings.Contains(message, "tidak valid"),
 		strings.Contains(message, "harus berstatus"),
+		strings.Contains(message, "harus selesai"),
 		strings.Contains(message, "tidak dapat"),
 		strings.Contains(message, "tidak dapat diunggah"):
 		writeJSONError(w, http.StatusBadRequest, message)
