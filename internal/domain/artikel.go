@@ -9,6 +9,7 @@ type Artikel struct {
 	IDArtikel     string    `json:"id_artikel"`
 	IDDishub      *int      `json:"id_dinas_perhubungan,omitempty"`
 	IDLaporan     string    `json:"id_laporan,omitempty"`
+	NomorLaporan  string    `json:"nomor_laporan,omitempty"`
 	Judul         string    `json:"judul"`
 	Kategori      string    `json:"kategori"`
 	Lokasi        string    `json:"lokasi"`

@@ -33,6 +33,15 @@ func (u *ArtikelUsecase) DaftarArtikel(
 	return u.repo.GetAll(ctx)
 }
 
+// DaftarArtikelTerkait mengembalikan artikel eksternal (tautan website) yang
+// ditambahkan petugas. Dipisahkan dari artikel perbaikan agar halaman
+// Publikasi Progres dapat menampilkan keduanya secara terpisah.
+func (u *ArtikelUsecase) DaftarArtikelTerkait(
+	ctx context.Context,
+) ([]domain.Artikel, error) {
+	return u.repo.GetTerkait(ctx)
+}
+
 func (u *ArtikelUsecase) BuatArtikel(
 	ctx context.Context,
 	idDishub int,

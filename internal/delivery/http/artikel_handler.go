@@ -56,6 +56,25 @@ func (h *ArtikelHandler) GetAll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// GET /api/dinas/artikel-terkait
+// Mengembalikan artikel terkait eksternal (tautan website) yang ditambahkan
+// petugas. Terpisah dari artikel perbaikan yang dibaca aplikasi warga.
+func (h *ArtikelHandler) GetTerkait(w http.ResponseWriter, r *http.Request) {
+	items, err := h.usecase.DaftarArtikelTerkait(r.Context())
+	if err != nil {
+		log.Printf("gagal mengambil artikel terkait: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "Gagal mengambil artikel terkait")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "sukses",
+		"message": "Artikel terkait berhasil diambil",
+		"data":    items,
+	})
+}
+
 // GET /api/artikel/{id_artikel}/foto?jenis=sebelum|sesudah
 func (h *ArtikelHandler) GetFoto(w http.ResponseWriter, r *http.Request) {
 	idArtikel := chi.URLParam(r, "id_artikel")

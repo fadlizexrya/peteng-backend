@@ -255,8 +255,8 @@ func (u *LaporanUsecase) UpdateStatusLaporanDishub(
 	}
 
 	// Jalur lama tetap dipertahankan untuk kompatibilitas, tetapi status
-	// selesai tidak boleh ditetapkan manual tanpa bukti perbaikan yang sudah
-	// lolos validasi AI. Penyelesaian normal memakai SimpanBuktiPenanganan.
+	// selesai tidak boleh ditetapkan manual tanpa bukti perbaikan.
+	// Penyelesaian normal memakai SimpanBuktiPenanganan.
 	if req.Status == "selesai" {
 		laporan, err := u.laporanRepo.GetByID(ctx, idLaporan)
 		if err != nil {
@@ -265,7 +265,7 @@ func (u *LaporanUsecase) UpdateStatusLaporanDishub(
 		if strings.TrimSpace(laporan.FotoBukti) == "" ||
 			strings.TrimSpace(laporan.StatusPenanganan) != "selesai_ditangani" {
 			return errors.New(
-				"laporan harus memiliki bukti perbaikan yang lolos validasi AI sebelum diselesaikan",
+				"laporan harus memiliki bukti perbaikan sebelum diselesaikan",
 			)
 		}
 	}
@@ -308,8 +308,9 @@ func (u *LaporanUsecase) MulaiPenanganan(
 	return nil
 }
 
-// SimpanBuktiPenanganan menyimpan bukti perbaikan lalu memvalidasinya
-// dengan AI. Bukti yang lolos langsung menutup laporan menjadi selesai.
+// SimpanBuktiPenanganan menyimpan bukti perbaikan dari petugas Dishub tanpa
+// melalui validasi AI. Setelah penyimpanan foto berhasil, status laporan
+// otomatis berubah menjadi selesai ditangani dan notifikasi dikirim ke pelapor.
 func (u *LaporanUsecase) SimpanBuktiPenanganan(
 	ctx context.Context,
 	idLaporan string,
@@ -320,7 +321,7 @@ func (u *LaporanUsecase) SimpanBuktiPenanganan(
 		return nil, errors.New("data bukti penanganan wajib diisi")
 	}
 
-	catatan := req.CatatanPenanganan
+	catatan := strings.TrimSpace(req.CatatanPenanganan)
 	if len([]rune(catatan)) < 3 {
 		return nil, errors.New("catatan penanganan minimal 3 karakter")
 	}
@@ -340,9 +341,11 @@ func (u *LaporanUsecase) SimpanBuktiPenanganan(
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(laporan.IDArtikel) != "" {
+		return nil, errors.New("bukti perbaikan tidak dapat diunggah setelah artikel dipublikasikan")
+	}
 
-	imageBytes, contentType, err := DecodeStoredPhoto(req.FotoBukti)
-	if err != nil {
+	if _, _, err := DecodeStoredPhoto(req.FotoBukti); err != nil {
 		return nil, err
 	}
 
@@ -357,69 +360,13 @@ func (u *LaporanUsecase) SimpanBuktiPenanganan(
 		return nil, err
 	}
 
-	if u.aiClient == nil {
-		return &domain.HasilPenanganan{
-			Selesai:          false,
-			Status:           "diproses",
-			StatusPenanganan: "menunggu_verifikasi",
-			Pesan:            "Bukti tersimpan. Validasi AI belum tersedia, status menunggu verifikasi.",
-		}, nil
-	}
-
-	aiCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	hasil, err := u.aiClient.ValidasiFoto(aiCtx, imageBytes, "bukti-perbaikan.jpg", contentType)
-	if err != nil {
-		return &domain.HasilPenanganan{
-			Selesai:          false,
-			Status:           "diproses",
-			StatusPenanganan: "menunggu_verifikasi",
-			Pesan:            "Bukti tersimpan, tetapi validasi AI belum berhasil. Coba unggah ulang.",
-		}, nil
-	}
-
-	alasan := ""
-	valid := false
-	if hasil != nil && hasil.PhotoStatus != nil {
-		if *hasil.PhotoStatus != "layak_dinilai" {
-			alasan = "Foto bukti belum layak dinilai AI. Gunakan foto perbaikan yang jelas."
-		} else if hasil.LightingClass != nil && *hasil.LightingClass == "terang" {
-			valid = true
-		} else if hasil.LightingClass != nil {
-			alasan = "AI menilai kondisi penerangan masih " + *hasil.LightingClass + ". Pastikan lampu sudah menyala terang."
-		} else {
-			alasan = "AI belum dapat memastikan kondisi penerangan setelah perbaikan."
-		}
-	} else {
-		alasan = "AI tidak mengembalikan hasil validasi yang lengkap."
-	}
-
-	if err := u.laporanRepo.SelesaikanPenanganan(
-		ctx,
-		idLaporan,
-		idDishub,
-		valid,
-		alasan,
-	); err != nil {
-		return nil, err
-	}
-
-	if valid {
-		u.notifier.KirimPerbaikanSelesai(idLaporan, laporan.KeteranganLokasi)
-		return &domain.HasilPenanganan{
-			Selesai:          true,
-			Status:           "selesai",
-			StatusPenanganan: "selesai_ditangani",
-			Pesan:            "Bukti perbaikan tervalidasi AI. Laporan selesai ditangani.",
-		}, nil
-	}
-
+	u.notifier.KirimPerbaikanSelesai(idLaporan, laporan.KeteranganLokasi)
 	return &domain.HasilPenanganan{
-		Selesai:          false,
-		Status:           "diproses",
-		StatusPenanganan: "menunggu_verifikasi",
-		Pesan:            alasan,
+		Selesai:           true,
+		Status:            "selesai",
+		StatusPenanganan:  "selesai_ditangani",
+		Pesan:             "Bukti perbaikan berhasil disimpan. Status laporan diperbarui menjadi Selesai Ditangani.",
+		KondisiPenerangan: kondisi,
 	}, nil
 }
 
@@ -443,12 +390,12 @@ func (u *LaporanUsecase) PublikasikanPerbaikan(
 		return nil, err
 	}
 
-	statusPenanganan := strings.TrimSpace(laporan.StatusPenanganan)
-	if laporan.Status != "selesai" && statusPenanganan != "selesai_ditangani" {
-		return nil, errors.New("laporan harus selesai ditangani sebelum dipublikasikan")
-	}
-	if strings.TrimSpace(laporan.FotoBukti) == "" {
-		return nil, errors.New("foto bukti perbaikan wajib tersedia sebelum publikasi")
+	if err := domain.ValidasiPublikasiPerbaikan(
+		laporan.Status,
+		laporan.StatusPenanganan,
+		laporan.FotoBukti,
+	); err != nil {
+		return nil, err
 	}
 
 	normal, err := normalisasiArtikelReq(&domain.ArtikelReq{

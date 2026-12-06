@@ -1,9 +1,15 @@
 package domain
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
 
 type Laporan struct {
 	IDLaporan           string      `json:"id_laporan"`
+	NomorLaporan        string      `json:"nomor_laporan"`
 	IDWarga             int         `json:"id_warga"`
 	Foto                string      `json:"foto"`
 	Latitude            float64     `json:"latitude"`
@@ -62,4 +68,46 @@ type HasilPenanganan struct {
 	StatusPenanganan  string `json:"status_penanganan"`
 	Pesan             string `json:"pesan"`
 	KondisiPenerangan string `json:"kondisi_penerangan,omitempty"`
+}
+
+// ValidasiUnggahBukti memeriksa apakah laporan boleh menerima bukti
+// perbaikan baru. Selain alur normal (diproses), laporan yang sudah selesai
+// ditangani tetapi belum punya bukti boleh dilengkapi, dan bukti yang gagal
+// divalidasi AI boleh diunggah ulang.
+func ValidasiUnggahBukti(status, statusPenanganan, fotoBukti string) error {
+	status = strings.TrimSpace(status)
+	penanganan := strings.TrimSpace(statusPenanganan)
+	bukti := strings.TrimSpace(fotoBukti)
+
+	switch status {
+	case "diproses":
+		if penanganan != "dalam_penanganan" && penanganan != "menunggu_verifikasi" {
+			return fmt.Errorf("bukti tidak dapat diunggah pada status penanganan %s", penanganan)
+		}
+	case "selesai":
+		switch {
+		case penanganan == "menunggu_verifikasi":
+			// Bukti sebelumnya belum lolos validasi AI; izinkan unggah ulang.
+		case (penanganan == "selesai_ditangani" || penanganan == "") && bukti == "":
+			// Laporan lama selesai tanpa foto bukti; izinkan dilengkapi.
+		default:
+			return fmt.Errorf("bukti tidak dapat diunggah pada status penanganan %s", penanganan)
+		}
+	default:
+		return fmt.Errorf("laporan harus berstatus diproses atau selesai, status sekarang: %s", status)
+	}
+	return nil
+}
+
+// ValidasiPublikasiPerbaikan memastikan artikel hanya diterbitkan dari
+// laporan yang selesai ditangani dan memiliki foto bukti perbaikan.
+func ValidasiPublikasiPerbaikan(status, statusPenanganan, fotoBukti string) error {
+	if strings.TrimSpace(status) != "selesai" ||
+		strings.TrimSpace(statusPenanganan) != "selesai_ditangani" {
+		return errors.New("laporan harus selesai ditangani sebelum dipublikasikan")
+	}
+	if strings.TrimSpace(fotoBukti) == "" {
+		return errors.New("foto bukti perbaikan wajib tersedia sebelum publikasi")
+	}
+	return nil
 }

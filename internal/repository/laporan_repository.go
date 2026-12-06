@@ -26,6 +26,9 @@ func (r *LaporanRepository) EnsureSchema(ctx context.Context) error {
 		`ALTER TABLE laporan ADD COLUMN IF NOT EXISTS catatan_penanganan text`,
 		`ALTER TABLE laporan ADD COLUMN IF NOT EXISTS foto_bukti text`,
 		`ALTER TABLE laporan ADD COLUMN IF NOT EXISTS tanggal_penanganan timestamptz`,
+		`ALTER TABLE laporan ADD COLUMN IF NOT EXISTS nomor_laporan text`,
+		// Sequence global untuk nomor laporan baru (LP-YYYY-NNNN).
+		`CREATE SEQUENCE IF NOT EXISTS laporan_nomor_seq`,
 		// Isi status penanganan untuk laporan lama agar dashboard Dishub konsisten.
 		`UPDATE laporan
 		 SET status_penanganan = CASE
@@ -35,6 +38,45 @@ func (r *LaporanRepository) EnsureSchema(ctx context.Context) error {
 		     ELSE NULL
 		 END
 		 WHERE status_penanganan IS NULL`,
+		// Mengisi nomor laporan yang belum memiliki nomor. Nomor dibuat per tahun
+		// dan diberi offset dari nomor terbesar yang sudah ada agar tidak bentrok.
+		`WITH existing AS (
+		     SELECT to_char(COALESCE(tanggal_laporan, CURRENT_TIMESTAMP), 'YYYY') AS thn,
+		            COALESCE(MAX(CAST(SUBSTRING(nomor_laporan FROM '([0-9]+)$') AS bigint)), 0) AS max_num
+		     FROM laporan
+		     WHERE nomor_laporan ~ '^LP-[0-9]{4}-[0-9]+$'
+		     GROUP BY 1
+		 ),
+		 numbered AS (
+		     SELECT l.id_laporan,
+		            'LP-' || to_char(COALESCE(l.tanggal_laporan, CURRENT_TIMESTAMP), 'YYYY') || '-' ||
+		            lpad((COALESCE(e.max_num, 0) + row_number() OVER (
+		                PARTITION BY to_char(COALESCE(l.tanggal_laporan, CURRENT_TIMESTAMP), 'YYYY')
+		                ORDER BY l.tanggal_laporan ASC, l.id_laporan ASC
+		            ))::text, 4, '0') AS generated_nomor
+		     FROM laporan l
+		     LEFT JOIN existing e
+		       ON e.thn = to_char(COALESCE(l.tanggal_laporan, CURRENT_TIMESTAMP), 'YYYY')
+		     WHERE l.nomor_laporan IS NULL OR l.nomor_laporan = ''
+		 )
+		 UPDATE laporan
+		 SET nomor_laporan = numbered.generated_nomor
+		 FROM numbered
+		 WHERE laporan.id_laporan = numbered.id_laporan`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_laporan_nomor_laporan_unique ON laporan(nomor_laporan) WHERE nomor_laporan IS NOT NULL AND nomor_laporan <> ''`,
+		// Selaraskan sequence dengan nomor terbesar yang sudah dipakai agar
+		// laporan baru tidak bertabrakan dengan data hasil migrasi.
+		`DO $$
+		 DECLARE max_num bigint;
+		 BEGIN
+		   SELECT COALESCE(MAX(CAST(SUBSTRING(nomor_laporan FROM '([0-9]+)$') AS bigint)), 0)
+		   INTO max_num
+		   FROM laporan
+		   WHERE nomor_laporan ~ '^LP-[0-9]{4}-[0-9]+$';
+		   IF max_num > 0 THEN
+		     PERFORM setval('laporan_nomor_seq', max_num, true);
+		   END IF;
+		 END $$`,
 	}
 
 	for _, statement := range statements {
@@ -69,10 +111,14 @@ func (r *LaporanRepository) CreateWithProgress(
 			kategori,
 			tingkat_kegelapan,
 			deskripsi,
-			status
+			status,
+			nomor_laporan
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'diajukan')
-		RETURNING id_laporan, status, tanggal_laporan, updated_at
+		VALUES (
+			$1, $2, $3, $4, $5, $6, $7, $8, 'diajukan',
+			'LP-' || to_char(CURRENT_TIMESTAMP, 'YYYY') || '-' || lpad(nextval('laporan_nomor_seq')::text, 4, '0')
+		)
+		RETURNING id_laporan, status, tanggal_laporan, updated_at, nomor_laporan
 	`
 
 	err = tx.QueryRow(
@@ -91,6 +137,7 @@ func (r *LaporanRepository) CreateWithProgress(
 		&laporan.Status,
 		&laporan.TanggalLaporan,
 		&laporan.UpdatedAt,
+		&laporan.NomorLaporan,
 	)
 	if err != nil {
 		return err
@@ -131,6 +178,7 @@ func (r *LaporanRepository) GetByWargaID(
 	query := `
 		SELECT
 			id_laporan,
+			COALESCE(nomor_laporan, '') AS nomor_laporan,
 			id_warga,
 			foto,
 			latitude,
@@ -169,6 +217,7 @@ func (r *LaporanRepository) GetByWargaID(
 
 		err := rows.Scan(
 			&laporan.IDLaporan,
+			&laporan.NomorLaporan,
 			&laporan.IDWarga,
 			&laporan.Foto,
 			&laporan.Latitude,
@@ -208,7 +257,7 @@ func (r *LaporanRepository) GetByID(
 	idLaporan string,
 ) (*domain.Laporan, error) {
 	query := `
-		SELECT id_laporan, id_warga, foto, latitude, longitude,
+		SELECT id_laporan, COALESCE(nomor_laporan, ''), id_warga, foto, latitude, longitude,
 		       keterangan_lokasi, kategori, tingkat_kegelapan, deskripsi,
 		       status,
 		       COALESCE(status_penanganan, ''),
@@ -227,7 +276,7 @@ func (r *LaporanRepository) GetByID(
 
 	var laporan domain.Laporan
 	err := r.db.QueryRow(ctx, query, idLaporan).Scan(
-		&laporan.IDLaporan, &laporan.IDWarga, &laporan.Foto,
+		&laporan.IDLaporan, &laporan.NomorLaporan, &laporan.IDWarga, &laporan.Foto,
 		&laporan.Latitude, &laporan.Longitude, &laporan.KeteranganLokasi,
 		&laporan.Kategori, &laporan.TingkatKegelapan, &laporan.Deskripsi,
 		&laporan.Status,
@@ -255,6 +304,7 @@ func (r *LaporanRepository) GetByIDAndWargaID(
 	query := `
 		SELECT
 			id_laporan,
+			COALESCE(nomor_laporan, '') AS nomor_laporan,
 			id_warga,
 			foto,
 			latitude,
@@ -289,6 +339,7 @@ func (r *LaporanRepository) GetByIDAndWargaID(
 		idWarga,
 	).Scan(
 		&laporan.IDLaporan,
+		&laporan.NomorLaporan,
 		&laporan.IDWarga,
 		&laporan.Foto,
 		&laporan.Latitude,
@@ -320,6 +371,7 @@ func (r *LaporanRepository) GetAll(ctx context.Context) ([]domain.Laporan, error
 	query := `
 		SELECT
 			id_laporan,
+			COALESCE(nomor_laporan, '') AS nomor_laporan,
 			id_warga,
 			foto,
 			latitude,
@@ -357,6 +409,7 @@ func (r *LaporanRepository) GetAll(ctx context.Context) ([]domain.Laporan, error
 
 		err := rows.Scan(
 			&laporan.IDLaporan,
+			&laporan.NomorLaporan,
 			&laporan.IDWarga,
 			&laporan.Foto,
 			&laporan.Latitude,
@@ -542,8 +595,9 @@ func (r *LaporanRepository) MulaiPenanganan(
 	return tx.Commit(ctx)
 }
 
-// SimpanBuktiPenanganan menyimpan catatan dan foto bukti perbaikan.
-// Status laporan tetap diproses sampai hasil validasi AI disimpan.
+// SimpanBuktiPenanganan menyimpan catatan dan foto bukti perbaikan serta
+// otomatis menandai laporan sebagai selesai ditangani dalam satu transaksi
+// atomik. Perubahan status hanya terjadi bila penyimpanan foto berhasil.
 func (r *LaporanRepository) SimpanBuktiPenanganan(
 	ctx context.Context,
 	idLaporan string,
@@ -560,12 +614,13 @@ func (r *LaporanRepository) SimpanBuktiPenanganan(
 
 	var status string
 	var statusPenanganan *string
+	var fotoBukti string
 	err = tx.QueryRow(ctx, `
-		SELECT status, status_penanganan
+		SELECT status, status_penanganan, COALESCE(foto_bukti, '')
 		FROM laporan
 		WHERE id_laporan = $1
 		FOR UPDATE
-	`, idLaporan).Scan(&status, &statusPenanganan)
+	`, idLaporan).Scan(&status, &statusPenanganan, &fotoBukti)
 	if err != nil {
 		return err
 	}
@@ -575,19 +630,18 @@ func (r *LaporanRepository) SimpanBuktiPenanganan(
 		penanganan = *statusPenanganan
 	}
 
-	if status != "diproses" {
-		return fmt.Errorf("laporan harus berstatus diproses, status sekarang: %s", status)
-	}
-	if penanganan != "dalam_penanganan" && penanganan != "menunggu_verifikasi" {
-		return fmt.Errorf("bukti tidak dapat diunggah pada status penanganan %s", penanganan)
+	if err := domain.ValidasiUnggahBukti(status, penanganan, fotoBukti); err != nil {
+		return err
 	}
 
 	_, err = tx.Exec(ctx, `
 		UPDATE laporan
-		SET status_penanganan = 'menunggu_verifikasi',
+		SET status = 'selesai',
+		    status_penanganan = 'selesai_ditangani',
 		    kondisi_penerangan = $2,
 		    catatan_penanganan = $3,
 		    foto_bukti = $4,
+		    tanggal_penanganan = COALESCE(tanggal_penanganan, NOW()),
 		    updated_at = NOW()
 		WHERE id_laporan = $1
 	`, idLaporan, kondisi, catatan, foto)
@@ -605,7 +659,7 @@ func (r *LaporanRepository) SimpanBuktiPenanganan(
 		)
 		VALUES ($1, $2, $3, $4, $5)
 	`, idLaporan, idDishub,
-		"Bukti perbaikan diunggah",
+		"Selesai ditangani",
 		catatan,
 		foto,
 	)

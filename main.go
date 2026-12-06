@@ -36,8 +36,16 @@ func main() {
 	db := config.ConnectDB()
 	defer db.Close()
 
-	// JWT MANAGER
+	// JWT MANAGER, SUPABASE VERIFIER & CAPTCHA MANAGER
 	jwtManager := auth.NewJWTManager()
+	supabaseVerifier := auth.NewSupabaseVerifierFromEnv()
+	if supabaseVerifier.Enabled() {
+		log.Println("Verifikasi JWT Supabase Auth (JWKS ES256) aktif.")
+	} else {
+		log.Println("Peringatan: SUPABASE_URL belum dikonfigurasi, verifikasi token Supabase nonaktif.")
+	}
+	captchaManager := auth.NewCaptchaManager()
+	captchaHandler := deliveryHttp.NewCaptchaHandler(captchaManager)
 
 	// SETUP WARGA
 	wargaRepo := repository.NewWargaRepository(db)
@@ -125,6 +133,12 @@ func main() {
 
 	// SETUP DINAS PERHUBUNGAN
 	dinasRepo := repository.NewDinasPerhubunganRepository(db)
+	if err := dinasRepo.EnsureSchema(context.Background()); err != nil {
+		log.Printf(
+			"Peringatan: gagal menyiapkan kolom profil dinas perhubungan: %v",
+			err,
+		)
+	}
 
 	dinasUsecase := usecase.NewDinasPerhubunganUsecase(
 		dinasRepo,
@@ -207,6 +221,7 @@ func main() {
 			"Authorization",
 			"Content-Type",
 			"X-CSRF-Token",
+			"X-Captcha-Token",
 		},
 
 		AllowCredentials: true,
@@ -215,6 +230,22 @@ func main() {
 	}))
 
 	// PUBLIC ROUTES
+	// CAPTCHA
+	r.Get(
+		"/api/captcha/challenge",
+		captchaHandler.GetChallenge,
+	)
+
+	r.Post(
+		"/api/captcha/verify",
+		captchaHandler.Verify,
+	)
+
+	r.Get(
+		"/api/captcha/status",
+		captchaHandler.Status,
+	)
+
 	// WARGA
 	r.Post(
 		"/api/warga/register",
@@ -288,6 +319,8 @@ func main() {
 		r.Use(
 			petengMiddleware.JWTMiddleware(
 				jwtManager,
+				supabaseVerifier,
+				dinasRepo,
 			),
 		)
 
@@ -331,10 +364,12 @@ func main() {
 	// PROTECTED ROUTES DINAS PERHUBUNGAN
 	r.Route("/api/dinas", func(r chi.Router) {
 
-		// Validasi JWT
+		// Validasi JWT (mendukung token Supabase Auth ES256 & JWT internal)
 		r.Use(
 			petengMiddleware.JWTMiddleware(
 				jwtManager,
+				supabaseVerifier,
+				dinasRepo,
 			),
 		)
 
@@ -343,6 +378,16 @@ func main() {
 			petengMiddleware.RequireRole(
 				"dishub",
 			),
+		)
+
+		r.Get(
+			"/me",
+			dinasHandler.GetMe,
+		)
+
+		r.Patch(
+			"/me",
+			dinasHandler.UpdateMe,
 		)
 
 		r.Get(
@@ -415,6 +460,11 @@ func main() {
 		)
 
 		// Artikel / informasi jalan Dishub.
+		r.Get(
+			"/artikel-terkait",
+			artikelHandler.GetTerkait,
+		)
+
 		r.Post(
 			"/artikel",
 			artikelHandler.Create,

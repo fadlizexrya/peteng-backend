@@ -57,6 +57,7 @@ const artikelSelect = `
 		a.id_artikel,
 		a.id_dinas_perhubungan,
 		COALESCE(a.id_laporan, '') AS id_laporan,
+		COALESCE(l.nomor_laporan, '') AS nomor_laporan,
 		a.judul,
 		a.kategori,
 		a.lokasi,
@@ -67,14 +68,15 @@ const artikelSelect = `
 		COALESCE(l.foto, '') <> '' AS ada_sebelum,
 		COALESCE(l.foto_bukti, '') <> '' AS ada_sesudah
 	FROM artikel a
-	JOIN laporan l ON l.id_laporan::text = a.id_laporan
+	LEFT JOIN laporan l ON l.id_laporan::text = a.id_laporan
 `
 
-// GetAll mengembalikan artikel perbaikan yang sudah dipublikasikan, lengkap
-// dengan penanda ketersediaan foto sebelum dan sesudah perbaikan.
+// GetAll mengembalikan semua artikel yang tampil di aplikasi warga:
+// artikel perbaikan (terhubung laporan) dan artikel eksternal (tautan web).
+// Artikel eksternal tidak punya nomor laporan/foto, sehingga kolom laporan
+// di-COALESCE menjadi nilai kosong.
 func (r *ArtikelRepository) GetAll(ctx context.Context) ([]domain.Artikel, error) {
 	rows, err := r.db.Query(ctx, artikelSelect+`
-		WHERE a.id_laporan IS NOT NULL
 		ORDER BY a.tanggal_terbit DESC
 	`)
 	if err != nil {
@@ -93,8 +95,51 @@ func (r *ArtikelRepository) GetAll(ctx context.Context) ([]domain.Artikel, error
 	return items, rows.Err()
 }
 
-// Create menyimpan artikel manual lama. Artikel manual tidak lagi tampil di
-// aplikasi warga karena tab Artikel hanya menampilkan artikel perbaikan.
+// artikelTerkaitSelect mengambil artikel eksternal (tautan website) yang
+// ditambahkan petugas. Artikel ini tidak terhubung ke laporan sehingga tidak
+// memakai JOIN laporan dan tidak tampil sebagai artikel perbaikan.
+const artikelTerkaitSelect = `
+	SELECT
+		a.id_artikel,
+		a.id_dinas_perhubungan,
+		COALESCE(a.id_laporan, '') AS id_laporan,
+		'' AS nomor_laporan,
+		a.judul,
+		a.kategori,
+		a.lokasi,
+		a.isi,
+		a.sumber_url,
+		a.tanggal_terbit,
+		a.created_at,
+		FALSE AS ada_sebelum,
+		FALSE AS ada_sesudah
+	FROM artikel a
+	WHERE a.id_laporan IS NULL
+	ORDER BY a.tanggal_terbit DESC
+`
+
+// GetTerkait mengembalikan artikel terkait eksternal (tanpa laporan).
+func (r *ArtikelRepository) GetTerkait(ctx context.Context) ([]domain.Artikel, error) {
+	rows, err := r.db.Query(ctx, artikelTerkaitSelect)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]domain.Artikel, 0)
+	for rows.Next() {
+		item, err := scanArtikel(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, *item)
+	}
+	return items, rows.Err()
+}
+
+// Create menyimpan artikel eksternal (tautan website) yang ditambahkan
+// petugas. Artikel ini tidak terhubung ke laporan dan tampil di aplikasi
+// warga sebagai informasi jalan, tanpa foto sebelum/sesudah.
 func (r *ArtikelRepository) Create(
 	ctx context.Context,
 	idDishub int,
@@ -255,6 +300,7 @@ func scanArtikel(row rowScanner) (*domain.Artikel, error) {
 		&item.IDArtikel,
 		&idDishub,
 		&item.IDLaporan,
+		&item.NomorLaporan,
 		&item.Judul,
 		&item.Kategori,
 		&item.Lokasi,
