@@ -88,6 +88,69 @@ func (r *WargaRepository) CreateWarga(ctx context.Context, warga *domain.Warga) 
 	).Scan(&warga.IDWarga, &warga.CreatedAt)
 }
 
+func (r *WargaRepository) GetPelaporByID(ctx context.Context, idWarga int) (*domain.PelaporProfil, error) {
+	query := `
+		SELECT
+			id_warga,
+			COALESCE(nama, ''),
+			COALESCE(email, ''),
+			COALESCE(nomor_telepon, ''),
+			created_at
+		FROM warga
+		WHERE id_warga = $1
+		LIMIT 1
+	`
+
+	var pelapor domain.PelaporProfil
+	err := r.db.QueryRow(ctx, query, idWarga).Scan(
+		&pelapor.IDWarga,
+		&pelapor.Nama,
+		&pelapor.Email,
+		&pelapor.NomorTelepon,
+		&pelapor.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &pelapor, nil
+}
+
+// GetPelaporRingkasMapByIDs mengambil ringkasan profil warga (tanpa email/telepon)
+// untuk daftar laporan Dishub berdasarkan kumpulan id_warga.
+func (r *WargaRepository) GetPelaporRingkasMapByIDs(ctx context.Context, ids []int) (map[int]domain.PelaporRingkas, error) {
+	result := make(map[int]domain.PelaporRingkas)
+	if len(ids) == 0 {
+		return result, nil
+	}
+
+	rows, err := r.db.Query(ctx, `
+		SELECT
+			id_warga,
+			COALESCE(nama, '')
+		FROM warga
+		WHERE id_warga = ANY($1)
+	`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var item domain.PelaporRingkas
+		if err := rows.Scan(&item.IDWarga, &item.Nama); err != nil {
+			return nil, err
+		}
+		result[item.IDWarga] = item
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (r *WargaRepository) GetByEmail(ctx context.Context, email string) (*domain.Warga, error) {
 	query := `
 		SELECT

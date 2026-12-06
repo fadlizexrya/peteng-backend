@@ -1,6 +1,11 @@
 package domain
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestValidasiUnggahBukti(t *testing.T) {
 	tests := []struct {
@@ -138,5 +143,35 @@ func TestValidasiPublikasiPerbaikan(t *testing.T) {
 					tt.status, tt.statusPenanganan, tt.fotoBukti, err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestPelaporProfilJSONNoSensitiveFields(t *testing.T) {
+	detail := LaporanDetail{
+		Laporan: Laporan{IDLaporan: "lap-1", IDWarga: 7},
+		Pelapor: &PelaporProfil{
+			IDWarga:      7,
+			Nama:         "Warga Uji",
+			Email:        "warga@example.com",
+			NomorTelepon: "08123456789",
+			CreatedAt:    time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		},
+	}
+
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+
+	body := string(raw)
+	for _, forbidden := range []string{"password", "password_email", "verification_token", "google_id"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("serialized LaporanDetail must not contain %q: %s", forbidden, body)
+		}
+	}
+	for _, expected := range []string{`"pelapor"`, `"id_warga":7`, `"nama":"Warga Uji"`, `"email":"warga@example.com"`, `"nomor_telepon":"08123456789"`} {
+		if !strings.Contains(body, expected) {
+			t.Fatalf("serialized LaporanDetail missing %s: %s", expected, body)
+		}
 	}
 }

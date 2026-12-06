@@ -127,6 +127,7 @@ func main() {
 		validasiAIUsecase,
 	)
 	laporanUsecase.SetNotifier(notifikasiUsecase)
+	laporanUsecase.SetWargaRepo(wargaRepo)
 	laporanHandler := deliveryHttp.NewLaporanHandler(
 		laporanUsecase,
 	)
@@ -430,6 +431,11 @@ func main() {
 		r.Get(
 			"/laporan/{id_laporan}",
 			laporanHandler.GetDetailDishub,
+		)
+
+		r.Get(
+			"/warga/{id_warga}",
+			wargaHandler.GetPelaporDishub,
 		)
 
 		r.Patch(

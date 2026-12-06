@@ -26,10 +26,18 @@ type Laporan struct {
 	FotoBuktiURL        string      `json:"foto_bukti_url,omitempty"`
 	IDArtikel           string      `json:"id_artikel,omitempty"`
 	SudahDipublikasikan bool        `json:"sudah_dipublikasikan"`
-	TanggalPenanganan   *time.Time  `json:"tanggal_penanganan,omitempty"`
-	TanggalLaporan      time.Time   `json:"tanggal_laporan"`
-	UpdatedAt           time.Time   `json:"updated_at"`
-	HasilValidasiAI     *ValidasiAI `json:"hasil_validasi_ai,omitempty"`
+	TanggalPenanganan   *time.Time      `json:"tanggal_penanganan,omitempty"`
+	TanggalLaporan      time.Time       `json:"tanggal_laporan"`
+	UpdatedAt           time.Time       `json:"updated_at"`
+	Pelapor             *PelaporRingkas `json:"pelapor,omitempty"`
+	HasilValidasiAI     *ValidasiAI     `json:"hasil_validasi_ai,omitempty"`
+}
+
+// PelaporRingkas memuat identitas visual minimal pemilik laporan untuk daftar utama Dishub.
+type PelaporRingkas struct {
+	IDWarga    int    `json:"id_warga"`
+	Nama       string `json:"nama"`
+	FotoProfil string `json:"foto_profil,omitempty"`
 }
 
 type LaporanReq struct {
@@ -42,8 +50,20 @@ type LaporanReq struct {
 	Deskripsi        string  `json:"deskripsi"`
 }
 
+// PelaporProfil memuat identitas dasar warga pemilik laporan untuk petugas
+// Dishub tanpa menyertakan kredensial atau metadata autentikasi internal.
+type PelaporProfil struct {
+	IDWarga      int       `json:"id_warga"`
+	Nama         string    `json:"nama"`
+	Email        string    `json:"email"`
+	NomorTelepon string    `json:"nomor_telepon"`
+	FotoProfil   string    `json:"foto_profil,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
 type LaporanDetail struct {
 	Laporan       Laporan          `json:"laporan"`
+	Pelapor       *PelaporProfil   `json:"pelapor,omitempty"`
 	HasilValidasi *ValidasiAI      `json:"hasil_validasi_ai,omitempty"`
 	Progres       []ProgresLaporan `json:"progres"`
 }

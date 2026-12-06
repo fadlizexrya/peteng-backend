@@ -69,6 +69,20 @@ func NewWargaUsecase(
 	}
 }
 
+func (u *WargaUsecase) GetPelaporProfil(ctx context.Context, idWarga int) (*domain.PelaporProfil, error) {
+	if idWarga <= 0 {
+		return nil, ErrInvalidInput
+	}
+	pelapor, err := u.repo.GetPelaporByID(ctx, idWarga)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrUserNotFound
+		}
+		return nil, err
+	}
+	return pelapor, nil
+}
+
 type RegisterResult struct {
 	Message   string `json:"message"`
 	Email     string `json:"email"`

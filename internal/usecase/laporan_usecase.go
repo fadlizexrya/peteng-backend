@@ -13,14 +13,27 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// WargaPelaporReader membaca profil dasar warga pemilik laporan untuk detail Dishub.
+type WargaPelaporReader interface {
+	GetPelaporByID(ctx context.Context, idWarga int) (*domain.PelaporProfil, error)
+	GetPelaporRingkasMapByIDs(ctx context.Context, ids []int) (map[int]domain.PelaporRingkas, error)
+}
+
 type LaporanUsecase struct {
 	laporanRepo  *repository.LaporanRepository
 	progresRepo  *repository.ProgresLaporanRepository
 	validasiRepo *repository.ValidasiAIRepository
 	artikelRepo  *repository.ArtikelRepository
+	wargaRepo    WargaPelaporReader
 	validasiAI   *ValidasiAIUsecase
 	aiClient     AIServiceClient
 	notifier     *NotifikasiUsecase
+}
+
+// SetWargaRepo memasang repositori warga agar detail laporan Dishub dapat
+// menampilkan profil pelapor berdasarkan id_warga.
+func (u *LaporanUsecase) SetWargaRepo(repo WargaPelaporReader) {
+	u.wargaRepo = repo
 }
 
 // SetNotifier memasang pengirim notifikasi push untuk perubahan status.
@@ -211,8 +224,20 @@ func (u *LaporanUsecase) DetailLaporanDishub(
 		laporan.HasilValidasiAI = hasil
 	}
 
+	var pelapor *domain.PelaporProfil
+	if u.wargaRepo != nil && laporan.IDWarga > 0 {
+		p, err := u.wargaRepo.GetPelaporByID(ctx, laporan.IDWarga)
+		if err != nil && !errors.Is(err, repository.ErrNotFound) && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil {
+			pelapor = p
+		}
+	}
+
 	return &domain.LaporanDetail{
 		Laporan:       *laporan,
+		Pelapor:       pelapor,
 		HasilValidasi: laporan.HasilValidasiAI,
 		Progres:       progres,
 	}, nil
@@ -225,6 +250,9 @@ func (u *LaporanUsecase) DaftarSemuaLaporan(
 	if err != nil {
 		return nil, err
 	}
+	if err := u.attachPelaporRingkas(ctx, laporans); err != nil {
+		return nil, err
+	}
 	if u.validasiRepo == nil {
 		return laporans, nil
 	}
@@ -232,6 +260,39 @@ func (u *LaporanUsecase) DaftarSemuaLaporan(
 		return nil, err
 	}
 	return laporans, nil
+}
+
+func (u *LaporanUsecase) attachPelaporRingkas(ctx context.Context, laporans []domain.Laporan) error {
+	if u.wargaRepo == nil || len(laporans) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{})
+	ids := make([]int, 0)
+	for i := range laporans {
+		id := laporans[i].IDWarga
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	pelaporMap, err := u.wargaRepo.GetPelaporRingkasMapByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range laporans {
+		if p, ok := pelaporMap[laporans[i].IDWarga]; ok {
+			copyP := p
+			laporans[i].Pelapor = &copyP
+		}
+	}
+	return nil
 }
 
 func (u *LaporanUsecase) UpdateStatusLaporanDishub(

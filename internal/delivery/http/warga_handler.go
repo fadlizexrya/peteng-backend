@@ -6,6 +6,10 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
 
 	"peteng-backend/internal/domain"
 	"peteng-backend/internal/usecase"
@@ -17,6 +21,33 @@ type WargaHandler struct {
 
 func NewWargaHandler(u *usecase.WargaUsecase) *WargaHandler {
 	return &WargaHandler{usecase: u}
+}
+
+func (h *WargaHandler) GetPelaporDishub(w http.ResponseWriter, r *http.Request) {
+	rawID := strings.TrimSpace(chi.URLParam(r, "id_warga"))
+	idWarga, err := strconv.Atoi(rawID)
+	if err != nil || idWarga <= 0 {
+		writeError(w, http.StatusBadRequest, "id_warga_tidak_valid", "ID warga tidak valid.")
+		return
+	}
+
+	pelapor, err := h.usecase.GetPelaporProfil(r.Context(), idWarga)
+	if err != nil {
+		switch {
+		case errors.Is(err, usecase.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "id_warga_tidak_valid", "ID warga tidak valid.")
+		case errors.Is(err, usecase.ErrUserNotFound):
+			writeError(w, http.StatusNotFound, "warga_tidak_ditemukan", "Profil warga tidak ditemukan.")
+		default:
+			writeError(w, http.StatusInternalServerError, "server_error", "Gagal mengambil profil warga.")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status": "sukses",
+		"data":   pelapor,
+	})
 }
 
 func (h *WargaHandler) Register(w http.ResponseWriter, r *http.Request) {
