@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"peteng-backend/config"
 	"peteng-backend/internal/auth"
@@ -198,15 +199,7 @@ func main() {
 	// CORS
 	r.Use(cors.Handler(cors.Options{
 
-		AllowedOrigins: []string{
-			"http://localhost:5173",
-			"http://127.0.0.1:5173",
-			"http://localhost:3000",
-			"http://localhost:62168",
-			"http://127.0.0.1:62168",
-			"http://localhost:26270",
-			"http://127.0.0.1:26270",
-		},
+		AllowedOrigins: buildAllowedOrigins(),
 
 		AllowedMethods: []string{
 			"GET",
@@ -528,4 +521,43 @@ func main() {
 			r,
 		),
 	)
+}
+
+// buildAllowedOrigins menggabungkan origin default (lokal + IP server)
+// dengan origin tambahan dari env CORS_ALLOWED_ORIGINS (dipisahkan koma).
+func buildAllowedOrigins() []string {
+	origins := []string{
+		"http://localhost:5173",
+		"http://127.0.0.1:5173",
+		"http://localhost:3000",
+		"http://localhost:62168",
+		"http://127.0.0.1:62168",
+		"http://localhost:26270",
+		"http://127.0.0.1:26270",
+		"http://20.244.1.78",
+		"http://20.244.1.78:8080",
+	}
+
+	seen := make(map[string]struct{}, len(origins))
+	for _, origin := range origins {
+		seen[origin] = struct{}{}
+	}
+
+	extra := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	if extra == "" {
+		return origins
+	}
+
+	for _, part := range strings.Split(extra, ",") {
+		origin := strings.TrimRight(strings.TrimSpace(part), "/")
+		if origin == "" {
+			continue
+		}
+		if _, exists := seen[origin]; !exists {
+			seen[origin] = struct{}{}
+			origins = append(origins, origin)
+		}
+	}
+
+	return origins
 }
