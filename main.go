@@ -581,6 +581,8 @@ func initPortalRevocation(
 	return nil
 }
 
+// buildAllowedOrigins menggabungkan origin default (lokal + IP server)
+// dengan origin tambahan dari env CORS_ALLOWED_ORIGINS (dipisahkan koma).
 func buildAllowedOrigins() []string {
 	origins := []string{
 		"http://localhost:5173",
@@ -600,6 +602,10 @@ func buildAllowedOrigins() []string {
 	}
 
 	extra := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	if extra == "" {
+		return origins
+	}
+
 	for _, part := range strings.Split(extra, ",") {
 		origin := strings.TrimRight(strings.TrimSpace(part), "/")
 		if origin == "" {

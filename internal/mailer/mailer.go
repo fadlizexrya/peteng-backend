@@ -53,7 +53,7 @@ func NewFromEnv() *Mailer {
 	verifyURL := strings.TrimSpace(os.Getenv("APP_VERIFY_URL"))
 
 	if verifyURL == "" {
-		verifyURL = "http://127.0.0.1:8080/api/warga/verify-email"
+		verifyURL = "http://20.244.1.78:8080/api/warga/verify-email"
 	}
 
 	return &Mailer{
