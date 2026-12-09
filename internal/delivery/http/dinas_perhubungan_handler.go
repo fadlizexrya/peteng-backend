@@ -2,7 +2,9 @@ package http
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"peteng-backend/internal/auth"
 	"peteng-backend/internal/entity"
 	"peteng-backend/internal/middleware"
 	"peteng-backend/internal/usecase"
@@ -121,6 +123,158 @@ func (h *DinasPerhubunganHandler) GetMe(
 		"status": "sukses",
 		"user":   res,
 	})
+}
+
+// POST /api/dinas/session
+// Menukarkan Supabase JWT + X-Captcha-Token pre-login sekali pakai menjadi
+// portal_captcha_token yang terikat ke identitas dan sesi Supabase aktif.
+func (h *DinasPerhubunganHandler) InitSession(captchaManager *auth.CaptchaManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+
+		idDishub, ok := r.Context().Value(middleware.UserIDKey).(int)
+		authUserID, _ := r.Context().Value(middleware.AuthUserIDKey).(string)
+		sessionID, _ := r.Context().Value(middleware.SupabaseSessionIDKey).(string)
+		if !ok || idDishub <= 0 || strings.TrimSpace(authUserID) == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":  "gagal",
+				"message": "Sesi autentikasi Supabase Dishub tidak valid",
+			})
+			return
+		}
+
+		preToken := strings.TrimSpace(r.Header.Get("X-Captcha-Token"))
+		if preToken == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":  "gagal",
+				"message": "Token verifikasi CAPTCHA diperlukan untuk memulai sesi portal",
+			})
+			return
+		}
+
+		if captchaManager == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":  "gagal",
+				"message": "Layanan CAPTCHA portal tidak tersedia",
+			})
+			return
+		}
+
+		if err := captchaManager.ConsumePreLoginToken(preToken); err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":  "gagal",
+				"message": err.Error(),
+			})
+			return
+		}
+
+		res, err := h.usecase.GetByID(r.Context(), idDishub)
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":  "gagal",
+				"message": err.Error(),
+			})
+			return
+		}
+
+		portalToken, expiresAt, err := captchaManager.IssuePortalSessionToken(authUserID, sessionID)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":  "gagal",
+				"message": "Gagal menerbitkan token sesi portal Dishub",
+			})
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":               "sukses",
+			"portal_captcha_token": portalToken,
+			"expires_at":           expiresAt,
+			"user":                 res,
+		})
+	}
+}
+
+// POST /api/dinas/logout
+func (h *DinasPerhubunganHandler) LogoutSession(captchaManager *auth.CaptchaManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if captchaManager == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":  "gagal",
+				"message": "Layanan pencabutan sesi portal tidak tersedia",
+			})
+			return
+		}
+
+		authUserID, _ := r.Context().Value(middleware.AuthUserIDKey).(string)
+		sessionID, _ := r.Context().Value(middleware.SupabaseSessionIDKey).(string)
+		if strings.TrimSpace(authUserID) == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":  "gagal",
+				"message": "Sesi autentikasi portal tidak valid, silakan login kembali",
+			})
+			return
+		}
+
+		token := strings.TrimSpace(r.Header.Get("X-Captcha-Token"))
+		if token == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":  "gagal",
+				"message": "Token sesi portal tidak ditemukan",
+			})
+			return
+		}
+
+		alreadyRevoked, err := captchaManager.RevokeBoundPortalSessionTokenWithContext(r.Context(), token, authUserID, sessionID)
+		if err != nil {
+			switch {
+			case errors.Is(err, auth.ErrRevocationStoreUnavailable):
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"status":  "gagal",
+					"message": "Gagal memverifikasi atau menyimpan pencabutan token portal di PostgreSQL",
+				})
+			case errors.Is(err, auth.ErrPortalTokenMismatch):
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"status":  "gagal",
+					"message": err.Error(),
+				})
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"status":  "gagal",
+					"message": err.Error(),
+				})
+			}
+			return
+		}
+
+		message := "Sesi portal berhasil diakhiri"
+		if alreadyRevoked {
+			message = "Sesi portal sudah diakhiri sebelumnya"
+		}
+
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":          "sukses",
+			"already_revoked": alreadyRevoked,
+			"message":         message,
+		})
+	}
 }
 
 // PATCH /api/dinas/me

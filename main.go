@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"strings"
+	"time"
 
 	"peteng-backend/config"
 	"peteng-backend/internal/auth"
@@ -45,7 +49,19 @@ func main() {
 		log.Println("Peringatan: SUPABASE_URL belum dikonfigurasi, verifikasi token Supabase nonaktif.")
 	}
 	captchaManager := auth.NewCaptchaManager()
-	captchaHandler := deliveryHttp.NewCaptchaHandler(captchaManager)
+	portalRevocationRepo := repository.NewPortalRevocationRepository(db)
+	revocationCtx, cancelRevocationCheck := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancelRevocationCheck()
+	if err := initPortalRevocation(revocationCtx, portalRevocationRepo, portalRevocationRepo, captchaManager); err != nil {
+		log.Fatalf("Startup backend dihentikan: %v", err)
+	}
+	recaptchaVerifier := auth.NewRecaptchaVerifierFromEnv()
+	if recaptchaVerifier.Enabled() {
+		log.Println("Verifikasi Google reCAPTCHA v2 aktif.")
+	} else {
+		log.Println("Peringatan: RECAPTCHA_SECRET_KEY belum dikonfigurasi, verifikasi reCAPTCHA akan ditolak.")
+	}
+	captchaHandler := deliveryHttp.NewCaptchaHandlerWithRecaptcha(captchaManager, recaptchaVerifier)
 
 	// SETUP WARGA
 	wargaRepo := repository.NewWargaRepository(db)
@@ -198,15 +214,7 @@ func main() {
 	// CORS
 	r.Use(cors.Handler(cors.Options{
 
-		AllowedOrigins: []string{
-			"http://localhost:5173",
-			"http://127.0.0.1:5173",
-			"http://localhost:3000",
-			"http://localhost:62168",
-			"http://127.0.0.1:62168",
-			"http://localhost:26270",
-			"http://127.0.0.1:26270",
-		},
+		AllowedOrigins: buildAllowedOrigins(),
 
 		AllowedMethods: []string{
 			"GET",
@@ -381,131 +389,150 @@ func main() {
 			),
 		)
 
-		r.Get(
-			"/me",
-			dinasHandler.GetMe,
-		)
-
-		r.Patch(
-			"/me",
-			dinasHandler.UpdateMe,
-		)
-
-		r.Get(
-			"/profile",
-			func(w http.ResponseWriter, r *http.Request) {
-
-				userID := r.Context().Value(
-					petengMiddleware.UserIDKey,
-				)
-
-				email := r.Context().Value(
-					petengMiddleware.EmailKey,
-				)
-
-				role := r.Context().Value(
-					petengMiddleware.RoleKey,
-				)
-
-				w.Header().Set(
-					"Content-Type",
-					"application/json",
-				)
-
-				json.NewEncoder(w).Encode(
-					map[string]interface{}{
-						"message": "JWT valid",
-						"user_id": userID,
-						"email":   email,
-						"role":    role,
-					},
-				)
-			},
-		)
-
-		r.Get(
-			"/laporan",
-			laporanHandler.GetAllForDishub,
-		)
-
-		r.Get(
-			"/laporan/{id_laporan}",
-			laporanHandler.GetDetailDishub,
-		)
-
-		r.Get(
-			"/warga/{id_warga}",
-			wargaHandler.GetPelaporDishub,
-		)
-
-		r.Patch(
-			"/laporan/{id_laporan}/status",
-			laporanHandler.UpdateStatusDishub,
-		)
-
-		// Penanganan perbaikan oleh Dishub.
+		// Endpoint inisiasi sesi portal: menukarkan Supabase JWT + pre-login X-Captcha-Token
+		// menjadi portal_captcha_token yang terikat ke user & session_id Supabase.
 		r.Post(
-			"/laporan/{id_laporan}/penanganan/mulai",
-			laporanHandler.MulaiPenanganan,
+			"/session",
+			dinasHandler.InitSession(captchaManager),
 		)
 
+		// Endpoint logout memverifikasi JWT Supabase + role Dishub, lalu memvalidasi HMAC
+		// serta ikatan token portal sebelum mencatat pencabutan secara idempoten di PostgreSQL.
 		r.Post(
-			"/laporan/{id_laporan}/penanganan/bukti",
-			laporanHandler.SimpanBuktiPenanganan,
+			"/logout",
+			dinasHandler.LogoutSession(captchaManager),
 		)
 
-		r.Post(
-			"/laporan/{id_laporan}/penanganan/verifikasi",
-			laporanHandler.VerifikasiBuktiPenanganan,
-		)
+		// Seluruh endpoint operasional Dishub wajib membawa portal_captcha_token yang valid.
+		r.Group(func(r chi.Router) {
+			r.Use(petengMiddleware.RequirePortalCaptcha(captchaManager))
 
-		// Publikasi artikel perbaikan dari laporan yang sudah selesai.
-		r.Post(
-			"/laporan/{id_laporan}/publikasi",
-			laporanHandler.PublikasikanPerbaikan,
-		)
+			r.Get(
+				"/me",
+				dinasHandler.GetMe,
+			)
 
-		// Artikel / informasi jalan Dishub.
-		r.Get(
-			"/artikel-terkait",
-			artikelHandler.GetTerkait,
-		)
+			r.Patch(
+				"/me",
+				dinasHandler.UpdateMe,
+			)
 
-		r.Post(
-			"/artikel",
-			artikelHandler.Create,
-		)
+			r.Get(
+				"/profile",
+				func(w http.ResponseWriter, r *http.Request) {
 
-		r.Delete(
-			"/artikel/{id_artikel}",
-			artikelHandler.Delete,
-		)
+					userID := r.Context().Value(
+						petengMiddleware.UserIDKey,
+					)
 
-		// Endpoint validasi AI untuk pengembangan
-		r.Post(
-			"/laporan/{id_laporan}/validasi-ai/mulai",
-			validasiAIHandler.Mulai,
-		)
+					email := r.Context().Value(
+						petengMiddleware.EmailKey,
+					)
 
-		r.Post(
-			"/laporan/{id_laporan}/validasi-ai/proses",
-			validasiAIHandler.Proses,
-		)
+					role := r.Context().Value(
+						petengMiddleware.RoleKey,
+					)
 
-		r.Post(
-			"/laporan/{id_laporan}/validasi-ai/retry",
-			validasiAIHandler.Retry,
-		)
+					w.Header().Set(
+						"Content-Type",
+						"application/json",
+					)
 
-		r.Post(
-			"/laporan/{id_laporan}/validasi-ai/mock",
-			validasiAIHandler.SimpanHasilMock,
-		)
+					json.NewEncoder(w).Encode(
+						map[string]interface{}{
+							"message": "JWT valid",
+							"user_id": userID,
+							"email":   email,
+							"role":    role,
+						},
+					)
+				},
+			)
 
-		r.Get(
-			"/laporan/{id_laporan}/validasi-ai",
-			validasiAIHandler.GetTerbaru,
-		)
+			r.Get(
+				"/laporan",
+				laporanHandler.GetAllForDishub,
+			)
+
+			r.Get(
+				"/laporan/{id_laporan}",
+				laporanHandler.GetDetailDishub,
+			)
+
+			r.Get(
+				"/warga/{id_warga}",
+				wargaHandler.GetPelaporDishub,
+			)
+
+			r.Patch(
+				"/laporan/{id_laporan}/status",
+				laporanHandler.UpdateStatusDishub,
+			)
+
+			// Penanganan perbaikan oleh Dishub.
+			r.Post(
+				"/laporan/{id_laporan}/penanganan/mulai",
+				laporanHandler.MulaiPenanganan,
+			)
+
+			r.Post(
+				"/laporan/{id_laporan}/penanganan/bukti",
+				laporanHandler.SimpanBuktiPenanganan,
+			)
+
+			r.Post(
+				"/laporan/{id_laporan}/penanganan/verifikasi",
+				laporanHandler.VerifikasiBuktiPenanganan,
+			)
+
+			// Publikasi artikel perbaikan dari laporan yang sudah selesai.
+			r.Post(
+				"/laporan/{id_laporan}/publikasi",
+				laporanHandler.PublikasikanPerbaikan,
+			)
+
+			// Artikel / informasi jalan Dishub.
+			r.Get(
+				"/artikel-terkait",
+				artikelHandler.GetTerkait,
+			)
+
+			r.Post(
+				"/artikel",
+				artikelHandler.Create,
+			)
+
+			r.Delete(
+				"/artikel/{id_artikel}",
+				artikelHandler.Delete,
+			)
+
+			// Endpoint validasi AI untuk pengembangan
+			r.Post(
+				"/laporan/{id_laporan}/validasi-ai/mulai",
+				validasiAIHandler.Mulai,
+			)
+
+			r.Post(
+				"/laporan/{id_laporan}/validasi-ai/proses",
+				validasiAIHandler.Proses,
+			)
+
+			r.Post(
+				"/laporan/{id_laporan}/validasi-ai/retry",
+				validasiAIHandler.Retry,
+			)
+
+			r.Post(
+				"/laporan/{id_laporan}/validasi-ai/mock",
+				validasiAIHandler.SimpanHasilMock,
+			)
+
+			r.Get(
+				"/laporan/{id_laporan}/validasi-ai",
+				validasiAIHandler.GetTerbaru,
+			)
+		})
 
 	})
 
@@ -528,4 +555,61 @@ func main() {
 			r,
 		),
 	)
+}
+
+type portalRevocationReadiness interface {
+	VerifyReady(ctx context.Context) error
+}
+
+func initPortalRevocation(
+	ctx context.Context,
+	checker portalRevocationReadiness,
+	store auth.PortalRevocationStore,
+	captchaManager *auth.CaptchaManager,
+) error {
+	if captchaManager == nil {
+		return errors.New("captcha manager belum diinisialisasi")
+	}
+	if checker == nil || store == nil {
+		return errors.New("repository pencabutan token portal belum tersedia")
+	}
+	if err := checker.VerifyReady(ctx); err != nil {
+		return fmt.Errorf("kesiapan tabel pencabutan token gagal: %w", err)
+	}
+	captchaManager.SetRevocationStore(store)
+	captchaManager.SetRequirePersistentRevocation(true)
+	return nil
+}
+
+func buildAllowedOrigins() []string {
+	origins := []string{
+		"http://localhost:5173",
+		"http://127.0.0.1:5173",
+		"http://localhost:3000",
+		"http://localhost:62168",
+		"http://127.0.0.1:62168",
+		"http://localhost:26270",
+		"http://127.0.0.1:26270",
+		"http://20.244.1.78",
+		"http://20.244.1.78:8080",
+	}
+
+	seen := make(map[string]struct{}, len(origins))
+	for _, origin := range origins {
+		seen[origin] = struct{}{}
+	}
+
+	extra := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	for _, part := range strings.Split(extra, ",") {
+		origin := strings.TrimRight(strings.TrimSpace(part), "/")
+		if origin == "" {
+			continue
+		}
+		if _, exists := seen[origin]; !exists {
+			seen[origin] = struct{}{}
+			origins = append(origins, origin)
+		}
+	}
+
+	return origins
 }

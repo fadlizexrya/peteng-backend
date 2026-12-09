@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -12,9 +13,11 @@ import (
 type contextKey string
 
 const (
-	UserIDKey contextKey = "user_id"
-	EmailKey  contextKey = "email"
-	RoleKey   contextKey = "role"
+	UserIDKey            contextKey = "user_id"
+	EmailKey             contextKey = "email"
+	RoleKey              contextKey = "role"
+	AuthUserIDKey        contextKey = "auth_user_id"
+	SupabaseSessionIDKey contextKey = "supabase_session_id"
 )
 
 // JWTMiddleware memvalidasi dua jenis Bearer token:
@@ -98,6 +101,8 @@ func JWTMiddleware(
 				ctx := context.WithValue(r.Context(), UserIDKey, dinas.IDDinasPerhubungan)
 				ctx = context.WithValue(ctx, EmailKey, email)
 				ctx = context.WithValue(ctx, RoleKey, "dishub")
+				ctx = context.WithValue(ctx, AuthUserIDKey, supaClaims.Subject)
+				ctx = context.WithValue(ctx, SupabaseSessionIDKey, supaClaims.SessionID)
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
@@ -107,6 +112,44 @@ func JWTMiddleware(
 				"Token tidak valid atau sudah expired",
 				http.StatusUnauthorized,
 			)
+		})
+	}
+}
+
+// RequirePortalCaptcha mewajibkan setiap request operasional Dishub menyertakan
+// header X-Captcha-Token (portal_captcha_token) yang sah dan terikat ke
+// identitas serta sesi Supabase aktif.
+func RequirePortalCaptcha(captchaManager *auth.CaptchaManager) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if captchaManager == nil {
+				http.Error(w, "Layanan verifikasi CAPTCHA portal belum tersedia", http.StatusServiceUnavailable)
+				return
+			}
+
+			authUserID, _ := r.Context().Value(AuthUserIDKey).(string)
+			sessionID, _ := r.Context().Value(SupabaseSessionIDKey).(string)
+			if strings.TrimSpace(authUserID) == "" {
+				http.Error(w, "Sesi autentikasi portal tidak valid, silakan login ulang melalui portal", http.StatusUnauthorized)
+				return
+			}
+
+			token := strings.TrimSpace(r.Header.Get("X-Captcha-Token"))
+			if token == "" {
+				http.Error(w, "Verifikasi CAPTCHA portal diperlukan, silakan login kembali", http.StatusUnauthorized)
+				return
+			}
+
+			if _, err := captchaManager.ValidatePortalSessionTokenWithContext(r.Context(), token, authUserID, sessionID); err != nil {
+				if errors.Is(err, auth.ErrRevocationStoreUnavailable) {
+					http.Error(w, err.Error(), http.StatusServiceUnavailable)
+					return
+				}
+				http.Error(w, err.Error(), http.StatusUnauthorized)
+				return
+			}
+
+			next.ServeHTTP(w, r)
 		})
 	}
 }

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,6 +22,15 @@ const (
 	captchaCodeLength  = 5
 	captchaChallengeTT = 5 * time.Minute
 	captchaSessionTTL  = 4 * time.Hour
+	preLoginTokenTTL   = 3 * time.Minute
+	defaultPortalTTL   = 24 * time.Hour
+)
+
+var (
+	ErrInvalidPortalToken         = errors.New("token sesi CAPTCHA portal tidak valid")
+	ErrPortalTokenMismatch        = errors.New("token sesi CAPTCHA tidak cocok dengan akun atau sesi aktif")
+	ErrPortalTokenRevoked         = errors.New("sesi portal telah diakhiri, silakan login kembali")
+	ErrRevocationStoreUnavailable = errors.New("penyimpanan pencabutan token portal tidak tersedia")
 )
 
 type CaptchaChallenge struct {
@@ -29,10 +39,20 @@ type CaptchaChallenge struct {
 	ExpiresIn      int    `json:"expires_in"`
 }
 
+type PortalRevocationStore interface {
+	RevokeToken(ctx context.Context, sid string, expiresAt time.Time) error
+	IsTokenRevoked(ctx context.Context, sid string, now time.Time) (bool, error)
+}
+
 type CaptchaManager struct {
-	key        []byte
-	mu         sync.Mutex
-	challenges map[string]time.Time
+	key                         []byte
+	portalTTL                   time.Duration
+	revocationStore             PortalRevocationStore
+	requirePersistentRevocation bool
+	mu                          sync.Mutex
+	challenges                  map[string]time.Time
+	preTokens                   map[string]time.Time
+	revokedPortals              map[string]time.Time
 }
 
 func NewCaptchaManager() *CaptchaManager {
@@ -48,10 +68,37 @@ func NewCaptchaManager() *CaptchaManager {
 
 func NewCaptchaManagerWithSecret(secret string) *CaptchaManager {
 	sum := sha256.Sum256([]byte("peteng-captcha-v1:" + secret))
-	return &CaptchaManager{
-		key:        sum[:],
-		challenges: make(map[string]time.Time),
+	portalTTL := defaultPortalTTL
+	if raw := strings.TrimSpace(os.Getenv("JWT_EXPIRE_HOURS")); raw != "" {
+		if hours, err := strconv.Atoi(raw); err == nil && hours > 0 {
+			portalTTL = time.Duration(hours) * time.Hour
+		}
 	}
+	return &CaptchaManager{
+		key:            sum[:],
+		portalTTL:      portalTTL,
+		challenges:     make(map[string]time.Time),
+		preTokens:      make(map[string]time.Time),
+		revokedPortals: make(map[string]time.Time),
+	}
+}
+
+func (m *CaptchaManager) SetRevocationStore(store PortalRevocationStore) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.revocationStore = store
+}
+
+func (m *CaptchaManager) SetRequirePersistentRevocation(required bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requirePersistentRevocation = required
+}
+
+func (m *CaptchaManager) getRevocationConfig() (PortalRevocationStore, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.revocationStore, m.requirePersistentRevocation
 }
 
 func (m *CaptchaManager) GenerateChallenge() (*CaptchaChallenge, error) {
@@ -159,6 +206,335 @@ func (m *CaptchaManager) ValidateSessionToken(sessionToken string) (time.Time, e
 		return time.Time{}, errors.New("sesi CAPTCHA telah berakhir")
 	}
 	return exp, nil
+}
+
+// IssuePreLoginToken menerbitkan token CAPTCHA sementara sekali pakai setelah
+// verifikasi Google reCAPTCHA berhasil, untuk ditukar saat inisiasi sesi portal.
+func (m *CaptchaManager) IssuePreLoginToken() (string, time.Time, error) {
+	id, err := randomHex(16)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	now := time.Now()
+	exp := now.Add(preLoginTokenTTL)
+
+	m.mu.Lock()
+	m.cleanupMapsLocked(now)
+	m.preTokens[id] = exp
+	m.mu.Unlock()
+
+	payload := fmt.Sprintf("pre.%s.%d", id, exp.Unix())
+	sig := m.signString(payload)
+	return payload + "." + sig, exp, nil
+}
+
+// ConsumePreLoginToken memvalidasi dan langsung menghanguskan token pre-login
+// agar hanya dapat digunakan satu kali untuk memulai sesi portal Dishub.
+func (m *CaptchaManager) ConsumePreLoginToken(token string) error {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 4 || parts[0] != "pre" {
+		return errors.New("token verifikasi CAPTCHA tidak valid atau sudah digunakan")
+	}
+	id, expStr, sig := parts[1], parts[2], parts[3]
+	payload := parts[0] + "." + id + "." + expStr
+	if !m.verifySignature(payload, sig) {
+		return errors.New("tanda tangan token CAPTCHA tidak valid")
+	}
+
+	expUnix, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil {
+		return errors.New("masa berlaku token CAPTCHA tidak valid")
+	}
+	exp := time.Unix(expUnix, 0)
+	now := time.Now()
+	if now.After(exp) {
+		m.consumePreID(id, now)
+		return errors.New("token CAPTCHA sementara telah kedaluwarsa, silakan centang ulang CAPTCHA")
+	}
+
+	if !m.consumePreID(id, now) {
+		return errors.New("token CAPTCHA sudah digunakan, silakan verifikasi ulang")
+	}
+	return nil
+}
+
+// IssuePortalSessionToken menerbitkan token portal yang terikat ke identitas
+// dan sesi Supabase (auth_user_id + session_id) petugas Dishub.
+func (m *CaptchaManager) IssuePortalSessionToken(authUserID, sessionID string) (string, time.Time, error) {
+	uid := strings.TrimSpace(authUserID)
+	if uid == "" {
+		return "", time.Time{}, errors.New("identitas pengguna Supabase tidak valid")
+	}
+	sid, err := randomHex(16)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	now := time.Now()
+	exp := now.Add(m.portalTTL)
+	bindDigest := portalBindDigest(uid, sessionID)
+
+	payload := fmt.Sprintf("portal.%s.%s.%d", sid, bindDigest, exp.Unix())
+	sig := m.signString(payload)
+	return payload + "." + sig, exp, nil
+}
+
+func (m *CaptchaManager) parseVerifiedPortalToken(token string) (sid, bindDigest string, exp time.Time, err error) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 5 || parts[0] != "portal" {
+		return "", "", time.Time{}, ErrInvalidPortalToken
+	}
+	sid, bindDigest, expStr, sig := parts[1], parts[2], parts[3], parts[4]
+	payload := parts[0] + "." + sid + "." + bindDigest + "." + expStr
+	if !m.verifySignature(payload, sig) {
+		return "", "", time.Time{}, fmt.Errorf("%w: tanda tangan tidak valid", ErrInvalidPortalToken)
+	}
+	expUnix, parseErr := strconv.ParseInt(expStr, 10, 64)
+	if parseErr != nil {
+		return "", "", time.Time{}, fmt.Errorf("%w: masa berlaku tidak valid", ErrInvalidPortalToken)
+	}
+	return sid, bindDigest, time.Unix(expUnix, 0), nil
+}
+
+func (m *CaptchaManager) checkPortalRevocation(ctx context.Context, sid string, now time.Time) (bool, error) {
+	store, requirePersistent := m.getRevocationConfig()
+	if store == nil {
+		if requirePersistent {
+			return true, fmt.Errorf("%w: store pencabutan persisten belum aktif", ErrRevocationStoreUnavailable)
+		}
+		return m.isPortalRevoked(sid, now), nil
+	}
+
+	revoked, err := store.IsTokenRevoked(ctx, sid, now)
+	if err != nil {
+		return true, fmt.Errorf("%w: gagal memeriksa status pencabutan sesi portal", ErrRevocationStoreUnavailable)
+	}
+	if revoked {
+		return true, nil
+	}
+	return m.isPortalRevoked(sid, now), nil
+}
+
+// ValidatePortalSessionToken memeriksa keaslian, masa berlaku, status pencabutan,
+// serta kecocokan ikatan identitas & sesi Supabase terhadap token portal.
+func (m *CaptchaManager) ValidatePortalSessionToken(token, authUserID, sessionID string) (time.Time, error) {
+	return m.ValidatePortalSessionTokenWithContext(context.Background(), token, authUserID, sessionID)
+}
+
+// ValidatePortalSessionTokenWithContext memvalidasi token portal dengan memeriksa
+// daftar pencabutan persisten PostgreSQL secara fail-closed.
+func (m *CaptchaManager) ValidatePortalSessionTokenWithContext(ctx context.Context, token, authUserID, sessionID string) (time.Time, error) {
+	sid, bindDigest, exp, err := m.parseVerifiedPortalToken(token)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	now := time.Now()
+	if now.After(exp) {
+		return time.Time{}, fmt.Errorf("%w: sesi verifikasi CAPTCHA portal telah kedaluwarsa, silakan login kembali", ErrInvalidPortalToken)
+	}
+
+	revoked, err := m.checkPortalRevocation(ctx, sid, now)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if revoked {
+		m.mu.Lock()
+		m.cleanupMapsLocked(now)
+		m.revokedPortals[sid] = exp
+		m.mu.Unlock()
+		return time.Time{}, ErrPortalTokenRevoked
+	}
+
+	expectedBind := portalBindDigest(strings.TrimSpace(authUserID), sessionID)
+	if !hmac.Equal([]byte(bindDigest), []byte(expectedBind)) {
+		return time.Time{}, ErrPortalTokenMismatch
+	}
+
+	return exp, nil
+}
+
+// RevokeBoundPortalSessionTokenWithContext memvalidasi tanda tangan HMAC dan ikatan
+// identitas + sesi Supabase sebelum mencabut token secara idempoten ke PostgreSQL.
+func (m *CaptchaManager) RevokeBoundPortalSessionTokenWithContext(ctx context.Context, token, authUserID, sessionID string) (bool, error) {
+	uid := strings.TrimSpace(authUserID)
+	if uid == "" {
+		return false, ErrPortalTokenMismatch
+	}
+
+	sid, bindDigest, exp, err := m.parseVerifiedPortalToken(token)
+	if err != nil {
+		return false, err
+	}
+
+	expectedBind := portalBindDigest(uid, sessionID)
+	if !hmac.Equal([]byte(bindDigest), []byte(expectedBind)) {
+		return false, ErrPortalTokenMismatch
+	}
+
+	store, requirePersistent := m.getRevocationConfig()
+	if store == nil && requirePersistent {
+		return false, fmt.Errorf("%w: store pencabutan persisten belum aktif", ErrRevocationStoreUnavailable)
+	}
+
+	now := time.Now()
+	if now.After(exp) {
+		return true, nil
+	}
+
+	revoked, err := m.checkPortalRevocation(ctx, sid, now)
+	if err != nil {
+		return false, err
+	}
+	if revoked {
+		m.mu.Lock()
+		m.cleanupMapsLocked(now)
+		m.revokedPortals[sid] = exp
+		m.mu.Unlock()
+		return true, nil
+	}
+
+	if store != nil {
+		if err := store.RevokeToken(ctx, sid, exp); err != nil {
+			return false, fmt.Errorf("%w: gagal menyimpan status pencabutan token portal", ErrRevocationStoreUnavailable)
+		}
+	}
+
+	m.mu.Lock()
+	m.cleanupMapsLocked(now)
+	m.revokedPortals[sid] = exp
+	m.mu.Unlock()
+	return false, nil
+}
+
+// RevokePortalSessionToken mencabut token portal secara persisten saat pengguna logout.
+func (m *CaptchaManager) RevokePortalSessionToken(token string) error {
+	return m.RevokePortalSessionTokenWithContext(context.Background(), token)
+}
+
+// RevokePortalSessionTokenWithContext memvalidasi token portal dan menyimpan
+// status pencabutannya ke penyimpanan persisten (PostgreSQL) serta memori.
+func (m *CaptchaManager) RevokePortalSessionTokenWithContext(ctx context.Context, token string) error {
+	sid, _, exp, err := m.parseVerifiedPortalToken(token)
+	if err != nil {
+		return err
+	}
+
+	store, requirePersistent := m.getRevocationConfig()
+	if store == nil && requirePersistent {
+		return fmt.Errorf("%w: store pencabutan persisten belum aktif", ErrRevocationStoreUnavailable)
+	}
+
+	now := time.Now()
+	if now.After(exp) {
+		return nil
+	}
+
+	if store != nil {
+		if err := store.RevokeToken(ctx, sid, exp); err != nil {
+			return fmt.Errorf("%w: gagal menyimpan status pencabutan token portal", ErrRevocationStoreUnavailable)
+		}
+	}
+
+	m.mu.Lock()
+	m.cleanupMapsLocked(now)
+	m.revokedPortals[sid] = exp
+	m.mu.Unlock()
+	return nil
+}
+
+// ValidateAnyToken memeriksa keabsahan token sesi CAPTCHA (pre-login, portal, atau verified lama)
+// tanpa menghanguskannya, digunakan oleh endpoint GET /api/captcha/status.
+func (m *CaptchaManager) ValidateAnyToken(token string) (time.Time, error) {
+	return m.ValidateAnyTokenWithContext(context.Background(), token)
+}
+
+func (m *CaptchaManager) ValidateAnyTokenWithContext(ctx context.Context, token string) (time.Time, error) {
+	trimmed := strings.TrimSpace(token)
+	switch {
+	case strings.HasPrefix(trimmed, "pre."):
+		parts := strings.Split(trimmed, ".")
+		if len(parts) != 4 {
+			return time.Time{}, errors.New("token CAPTCHA tidak valid")
+		}
+		id, expStr, sig := parts[1], parts[2], parts[3]
+		if !m.verifySignature("pre."+id+"."+expStr, sig) {
+			return time.Time{}, errors.New("token CAPTCHA tidak terverifikasi")
+		}
+		expUnix, err := strconv.ParseInt(expStr, 10, 64)
+		if err != nil {
+			return time.Time{}, errors.New("masa berlaku token CAPTCHA tidak valid")
+		}
+		exp := time.Unix(expUnix, 0)
+		now := time.Now()
+		if now.After(exp) {
+			return time.Time{}, errors.New("token CAPTCHA telah kedaluwarsa")
+		}
+		m.mu.Lock()
+		_, exists := m.preTokens[id]
+		m.mu.Unlock()
+		if !exists {
+			return time.Time{}, errors.New("token CAPTCHA sudah digunakan")
+		}
+		return exp, nil
+	case strings.HasPrefix(trimmed, "portal."):
+		sid, _, exp, err := m.parseVerifiedPortalToken(trimmed)
+		if err != nil {
+			return time.Time{}, err
+		}
+		now := time.Now()
+		if now.After(exp) {
+			return time.Time{}, fmt.Errorf("%w: sesi portal telah kedaluwarsa", ErrInvalidPortalToken)
+		}
+		revoked, err := m.checkPortalRevocation(ctx, sid, now)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if revoked {
+			return time.Time{}, ErrPortalTokenRevoked
+		}
+		return exp, nil
+	default:
+		return m.ValidateSessionToken(trimmed)
+	}
+}
+
+func (m *CaptchaManager) consumePreID(id string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cleanupMapsLocked(now)
+	exp, exists := m.preTokens[id]
+	if !exists {
+		return false
+	}
+	delete(m.preTokens, id)
+	return !now.After(exp)
+}
+
+func (m *CaptchaManager) isPortalRevoked(sid string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cleanupMapsLocked(now)
+	exp, revoked := m.revokedPortals[sid]
+	return revoked && !now.After(exp)
+}
+
+func (m *CaptchaManager) cleanupMapsLocked(now time.Time) {
+	m.cleanupExpiredLocked(now)
+	for id, exp := range m.preTokens {
+		if now.After(exp) {
+			delete(m.preTokens, id)
+		}
+	}
+	for sid, exp := range m.revokedPortals {
+		if now.After(exp) {
+			delete(m.revokedPortals, sid)
+		}
+	}
+}
+
+func portalBindDigest(authUserID, sessionID string) string {
+	sum := sha256.Sum256([]byte("portal-bind:" + strings.TrimSpace(authUserID) + ":" + strings.TrimSpace(sessionID)))
+	return hex.EncodeToString(sum[:16])
 }
 
 func (m *CaptchaManager) consumeChallenge(id string, now time.Time) bool {

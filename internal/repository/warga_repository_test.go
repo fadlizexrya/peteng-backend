@@ -21,18 +21,29 @@ func readEnvValue(envPath, key string) string {
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
+	var result string
+	found := false
+
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+
 		k, v, ok := strings.Cut(line, "=")
-		if !ok || strings.TrimSpace(k) != key {
+		if !ok || strings.TrimSpace(k) != key || found {
 			continue
 		}
-		return strings.Trim(strings.TrimSpace(v), `"'`)
+
+		result = strings.Trim(strings.TrimSpace(v), `"'`)
+		found = true
 	}
-	return ""
+
+	if err := scanner.Err(); err != nil {
+		return ""
+	}
+
+	return result
 }
 
 func TestGetPelaporByIDReadOnlyDB(t *testing.T) {

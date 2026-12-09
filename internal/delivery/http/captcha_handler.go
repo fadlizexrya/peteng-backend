@@ -9,11 +9,19 @@ import (
 )
 
 type CaptchaHandler struct {
-	manager *auth.CaptchaManager
+	manager   *auth.CaptchaManager
+	recaptcha *auth.RecaptchaVerifier
 }
 
 func NewCaptchaHandler(manager *auth.CaptchaManager) *CaptchaHandler {
 	return &CaptchaHandler{manager: manager}
+}
+
+func NewCaptchaHandlerWithRecaptcha(manager *auth.CaptchaManager, recaptcha *auth.RecaptchaVerifier) *CaptchaHandler {
+	return &CaptchaHandler{
+		manager:   manager,
+		recaptcha: recaptcha,
+	}
 }
 
 // GET /api/captcha/challenge
@@ -35,11 +43,44 @@ func (h *CaptchaHandler) GetChallenge(w http.ResponseWriter, r *http.Request) {
 // POST /api/captcha/verify
 func (h *CaptchaHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		RecaptchaToken string `json:"recaptcha_token"`
+		Response       string `json:"response"`
 		ChallengeToken string `json:"challenge_token"`
 		Answer         string `json:"answer"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Format permintaan CAPTCHA tidak valid")
+		return
+	}
+
+	if h.recaptcha != nil {
+		token := strings.TrimSpace(req.RecaptchaToken)
+		if token == "" {
+			token = strings.TrimSpace(req.Response)
+		}
+		if err := h.recaptcha.VerifyToken(r.Context(), token); err != nil {
+			statusCode := http.StatusBadRequest
+			if strings.Contains(err.Error(), "menghubungi layanan Google") || strings.Contains(err.Error(), "status ") {
+				statusCode = http.StatusServiceUnavailable
+			}
+			writeJSONError(w, statusCode, err.Error())
+			return
+		}
+
+		preToken, expiresAt, err := h.manager.IssuePreLoginToken()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "Gagal membuat token verifikasi CAPTCHA")
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":        "sukses",
+			"message":       "Google reCAPTCHA berhasil diverifikasi",
+			"captcha_token": preToken,
+			"expires_at":    expiresAt,
+		})
 		return
 	}
 
@@ -67,7 +108,7 @@ func (h *CaptchaHandler) Status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	expiresAt, err := h.manager.ValidateSessionToken(token)
+	expiresAt, err := h.manager.ValidateAnyTokenWithContext(r.Context(), token)
 	if err != nil {
 		writeJSONError(w, http.StatusUnauthorized, err.Error())
 		return
