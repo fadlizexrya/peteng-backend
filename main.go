@@ -185,6 +185,12 @@ func main() {
 	// SETUP LOKASI
 	lokasiRepo := repository.NewLokasiRepository(db)
 	ruasJalanRepo := repository.NewRuasJalanRepository(db)
+	if err := ruasJalanRepo.EnsureSchema(context.Background()); err != nil {
+		log.Printf(
+			"Peringatan: gagal menyiapkan kolom/index ruas jalan: %v",
+			err,
+		)
+	}
 
 	lokasiUsecase := usecase.NewLokasiUsecase(
 		lokasiRepo,

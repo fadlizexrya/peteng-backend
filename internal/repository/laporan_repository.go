@@ -3,6 +3,8 @@ package repository
 import (
 	"context"
 	"fmt"
+	"log"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"peteng-backend/internal/domain"
 )
@@ -615,12 +617,20 @@ func (r *LaporanRepository) SimpanBuktiPenanganan(
 	var status string
 	var statusPenanganan *string
 	var fotoBukti string
+	var latitude, longitude float64
 	err = tx.QueryRow(ctx, `
-		SELECT status, status_penanganan, COALESCE(foto_bukti, '')
+		SELECT status, status_penanganan, COALESCE(foto_bukti, ''),
+		       latitude, longitude
 		FROM laporan
 		WHERE id_laporan = $1
 		FOR UPDATE
-	`, idLaporan).Scan(&status, &statusPenanganan, &fotoBukti)
+	`, idLaporan).Scan(
+		&status,
+		&statusPenanganan,
+		&fotoBukti,
+		&latitude,
+		&longitude,
+	)
 	if err != nil {
 		return err
 	}
@@ -665,6 +675,26 @@ func (r *LaporanRepository) SimpanBuktiPenanganan(
 	)
 	if err != nil {
 		return err
+	}
+
+	if statusRuas, ok := StatusPeneranganDariKondisiPerbaikan(kondisi); ok {
+		diperbarui, err := PerbaruiRuasTerdekatDariLaporan(
+			ctx,
+			tx,
+			longitude,
+			latitude,
+			statusRuas,
+			SumberDataBuktiPenangananDishub,
+		)
+		if err != nil {
+			return err
+		}
+		if !diperbarui {
+			log.Printf(
+				"peringatan: bukti penanganan laporan %s tersimpan tetapi tidak ditemukan ruas jalan/OSM di sekitar lokasi",
+				idLaporan,
+			)
+		}
 	}
 
 	return tx.Commit(ctx)

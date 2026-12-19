@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 
 	"peteng-backend/internal/domain"
 
@@ -125,13 +126,14 @@ func (r *ValidasiAIRepository) SimpanHasilMock(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var status string
+	var status, alamat string
+	var latitude, longitude float64
 	err = tx.QueryRow(ctx, `
-		SELECT status
+		SELECT status, keterangan_lokasi, latitude, longitude
 		FROM laporan
 		WHERE id_laporan = $1
 		FOR UPDATE
-	`, idLaporan).Scan(&status)
+	`, idLaporan).Scan(&status, &alamat, &latitude, &longitude)
 	if err != nil {
 		return err
 	}
@@ -204,6 +206,50 @@ func (r *ValidasiAIRepository) SimpanHasilMock(
 	)
 	if err != nil {
 		return err
+	}
+
+	if statusAkhir == "diterima" {
+		if alamat == "" {
+			return errors.New("alamat laporan wajib diisi untuk data ruas jalan")
+		}
+
+		statusRuas, err := StatusPeneranganDariLevelAI(req.TingkatKegelapanAI)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.Exec(ctx, `
+			INSERT INTO public.lokasi (alamat, latitude, longitude)
+			SELECT $1, $2, $3
+			WHERE NOT EXISTS (
+				SELECT 1
+				FROM public.lokasi
+				WHERE alamat = $1
+				  AND latitude = $2
+				  AND longitude = $3
+			)
+		`, alamat, latitude, longitude)
+		if err != nil {
+			return fmt.Errorf("gagal menyimpan lokasi jalan: %w", err)
+		}
+
+		diperbarui, err := PerbaruiRuasTerdekatDariLaporan(
+			ctx,
+			tx,
+			longitude,
+			latitude,
+			statusRuas,
+			SumberDataLaporanAIValid,
+		)
+		if err != nil {
+			return err
+		}
+		if !diperbarui {
+			log.Printf(
+				"peringatan: laporan %s diterima tetapi tidak ditemukan ruas jalan/OSM di sekitar lokasi",
+				idLaporan,
+			)
+		}
 	}
 
 	return tx.Commit(ctx)
@@ -329,7 +375,14 @@ func (r *ValidasiAIRepository) SimpanHasilAI(
 
 	if statusAkhir == "diterima" {
 		if alamat == "" {
-			return errors.New("alamat laporan wajib diisi untuk data jalan gelap")
+			return errors.New("alamat laporan wajib diisi untuk data ruas jalan")
+		}
+
+		statusRuas, err := StatusPeneranganDariLevelAI(
+			*hasil.Data.TingkatKegelapanAI,
+		)
+		if err != nil {
+			return err
 		}
 
 		_, err = tx.Exec(ctx, `
@@ -344,32 +397,25 @@ func (r *ValidasiAIRepository) SimpanHasilAI(
 		)
 		`, alamat, latitude, longitude)
 		if err != nil {
-			return fmt.Errorf("gagal menyimpan lokasi jalan gelap: %w", err)
+			return fmt.Errorf("gagal menyimpan lokasi jalan: %w", err)
 		}
 
-		_, err = tx.Exec(ctx, `
-			WITH laporan_point AS (
-				SELECT ST_Transform(
-					ST_SetSRID(ST_MakePoint($1, $2), 4326),
-					32749
-				) AS geom
-			), ruas_terdekat AS (
-				SELECT r.id_ruas
-				FROM public.ruas_jalan r
-				CROSS JOIN laporan_point p
-				WHERE ST_DWithin(ST_Transform(r.geom, 32749), p.geom, 15.0)
-				ORDER BY ST_Distance(ST_Transform(r.geom, 32749), p.geom)
-				LIMIT 1
-			)
-			UPDATE public.ruas_jalan r
-			SET tingkat_penerangan = 'gelap',
-			    sumber_data = 'laporan_ai_valid',
-			    updated_at = NOW()
-			FROM ruas_terdekat t
-			WHERE r.id_ruas = t.id_ruas
-		`, longitude, latitude)
+		diperbarui, err := PerbaruiRuasTerdekatDariLaporan(
+			ctx,
+			tx,
+			longitude,
+			latitude,
+			statusRuas,
+			SumberDataLaporanAIValid,
+		)
 		if err != nil {
-			return fmt.Errorf("gagal memperbarui tingkat penerangan ruas jalan: %w", err)
+			return err
+		}
+		if !diperbarui {
+			log.Printf(
+				"peringatan: laporan %s diterima tetapi tidak ditemukan ruas jalan/OSM di sekitar lokasi",
+				idLaporan,
+			)
 		}
 	}
 
