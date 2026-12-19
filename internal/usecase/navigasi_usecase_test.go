@@ -434,3 +434,91 @@ func TestHitungPeringkatRute_CakupanMemadaiDirekomendasikan(t *testing.T) {
 		t.Error("rute kedua yang layak juga seharusnya memiliki skor akhir")
 	}
 }
+
+func TestBangunLangkahNavigasi_DariLegOSRM(t *testing.T) {
+	legs := []LegOSRM{
+		{
+			Steps: []LangkahOSRM{
+				{
+					Distance: 100.126,
+					Duration: 15.234,
+					Name:     "",
+					Ref:      "Jalan Utama",
+					Maneuver: ManuverOSRM{
+						Type:     "depart",
+						Modifier: "straight",
+						Location: []float64{108.440516, -6.463431},
+					},
+				},
+				{
+					Distance: 250.454,
+					Duration: 30.555,
+					Name:     "Jalan Kedua",
+					Maneuver: ManuverOSRM{
+						Type:     "turn",
+						Modifier: "right",
+						Location: []float64{108.441369, -6.463245},
+					},
+				},
+				{
+					Distance: 0,
+					Duration: 0,
+					Name:     "Jalan Kedua",
+					Maneuver: ManuverOSRM{
+						Type:     "arrive",
+						Modifier: "straight",
+						Location: []float64{108.4237, -6.467},
+					},
+				},
+			},
+		},
+	}
+
+	hasil := bangunLangkahNavigasi(legs)
+
+	if len(hasil) != 3 {
+		t.Fatalf("diharapkan 3 langkah, didapat %d", len(hasil))
+	}
+
+	if hasil[0].Urutan != 1 || hasil[1].Urutan != 2 || hasil[2].Urutan != 3 {
+		t.Errorf("urutan langkah tidak sesuai: %+v", hasil)
+	}
+
+	if hasil[0].NamaJalan != "Jalan Utama" {
+		t.Errorf("nama jalan fallback ref = %q, ingin Jalan Utama", hasil[0].NamaJalan)
+	}
+
+	if hasil[1].NamaJalan != "Jalan Kedua" {
+		t.Errorf("nama jalan langkah kedua = %q", hasil[1].NamaJalan)
+	}
+
+	if hasil[0].JarakMulaiMeter != 0 {
+		t.Errorf("jarak mulai langkah pertama = %.2f, ingin 0", hasil[0].JarakMulaiMeter)
+	}
+	if hasil[1].JarakMulaiMeter != 100.13 {
+		t.Errorf("jarak mulai langkah kedua = %.2f, ingin 100.13", hasil[1].JarakMulaiMeter)
+	}
+	if hasil[2].JarakMulaiMeter != 350.58 {
+		t.Errorf("jarak mulai langkah ketiga = %.2f, ingin 350.58", hasil[2].JarakMulaiMeter)
+	}
+
+	if hasil[1].JenisManuver != "turn" || hasil[1].Modifier != "right" {
+		t.Errorf("manuver langkah kedua tidak sesuai: %+v", hasil[1])
+	}
+
+	if len(hasil[1].Koordinat) != 2 ||
+		hasil[1].Koordinat[0] != 108.441369 ||
+		hasil[1].Koordinat[1] != -6.463245 {
+		t.Errorf("koordinat langkah kedua tidak sesuai: %+v", hasil[1].Koordinat)
+	}
+}
+
+func TestBangunLangkahNavigasi_LegKosong(t *testing.T) {
+	hasil := bangunLangkahNavigasi(nil)
+	if hasil == nil {
+		t.Fatal("hasil harus slice kosong non-nil")
+	}
+	if len(hasil) != 0 {
+		t.Fatalf("diharapkan 0 langkah, didapat %d", len(hasil))
+	}
+}

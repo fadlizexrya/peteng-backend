@@ -51,12 +51,46 @@ type RuteOSRM struct {
 	Distance float64         `json:"distance"`
 	Duration float64         `json:"duration"`
 	Geometry json.RawMessage `json:"geometry"`
+	Legs     []LegOSRM       `json:"legs"`
+}
+
+type LegOSRM struct {
+	Steps []LangkahOSRM `json:"steps"`
+}
+
+type LangkahOSRM struct {
+	Distance float64     `json:"distance"`
+	Duration float64     `json:"duration"`
+	Name     string      `json:"name"`
+	Ref      string      `json:"ref"`
+	Exit     int         `json:"exit"`
+	Maneuver ManuverOSRM `json:"maneuver"`
+}
+
+type ManuverOSRM struct {
+	Type     string    `json:"type"`
+	Modifier string    `json:"modifier"`
+	Location []float64 `json:"location"`
 }
 
 type ResponsOSRM struct {
 	Code    string     `json:"code"`
 	Message string     `json:"message,omitempty"`
 	Routes  []RuteOSRM `json:"routes"`
+}
+
+// LangkahNavigasi adalah satu instruksi belok/lurus untuk navigasi
+// langkah demi langkah.
+type LangkahNavigasi struct {
+	Urutan          int       `json:"urutan"`
+	JenisManuver    string    `json:"jenis_manuver"`
+	Modifier        string    `json:"modifier"`
+	NamaJalan       string    `json:"nama_jalan"`
+	JarakMeter      float64   `json:"jarak_meter"`
+	DurasiDetik     float64   `json:"durasi_detik"`
+	JarakMulaiMeter float64   `json:"jarak_mulai_meter"`
+	Koordinat       []float64 `json:"koordinat"`
+	NomorKeluar     int       `json:"nomor_keluar,omitempty"`
 }
 
 // Hasil penilaian kondisi penerangan.
@@ -88,6 +122,7 @@ type RuteNavigasi struct {
 	StatusWilayah    string                        `json:"status_wilayah"`
 	Penerangan       PenilaianPenerangan           `json:"penerangan"`
 	SegmenPenerangan []repository.SegmenPenerangan `json:"segmen_penerangan"`
+	LangkahNavigasi  []LangkahNavigasi             `json:"langkah_navigasi"`
 	SkorJarak        float64                       `json:"skor_jarak"`
 	SkorDurasi       float64                       `json:"skor_durasi"`
 	SkorAkhir        *float64                      `json:"skor_akhir"`
@@ -194,7 +229,7 @@ func (u *NavigasiUsecase) CariRute(
 	params.Set("alternatives", "3")
 	params.Set("overview", "full")
 	params.Set("geometries", "geojson")
-	params.Set("steps", "false")
+	params.Set("steps", "true")
 
 	req, err := http.NewRequestWithContext(
 		ctx,
@@ -338,12 +373,54 @@ func (u *NavigasiUsecase) CariRute(
 			StatusWilayah:    statusWilayah,
 			Penerangan:       penilaian,
 			SegmenPenerangan: penilaianDB.Segmen,
+			LangkahNavigasi:  bangunLangkahNavigasi(rute.Legs),
 		})
 	}
 
 	hitungPeringkatRute(hasil)
 
 	return hasil, nil
+}
+
+// bangunLangkahNavigasi mengubah langkah OSRM menjadi daftar langkah
+// navigasi dengan jarak mulai kumulatif dari titik awal.
+func bangunLangkahNavigasi(legs []LegOSRM) []LangkahNavigasi {
+	hasil := make([]LangkahNavigasi, 0)
+	jarakMulai := 0.0
+
+	for _, leg := range legs {
+		for _, langkah := range leg.Steps {
+			namaJalan := langkah.Name
+			if namaJalan == "" {
+				namaJalan = langkah.Ref
+			}
+
+			koordinat := make([]float64, 0, 2)
+			if len(langkah.Maneuver.Location) >= 2 {
+				koordinat = append(
+					koordinat,
+					langkah.Maneuver.Location[0],
+					langkah.Maneuver.Location[1],
+				)
+			}
+
+			hasil = append(hasil, LangkahNavigasi{
+				Urutan:          len(hasil) + 1,
+				JenisManuver:    langkah.Maneuver.Type,
+				Modifier:        langkah.Maneuver.Modifier,
+				NamaJalan:       namaJalan,
+				JarakMeter:      math.Round(langkah.Distance*100) / 100,
+				DurasiDetik:     math.Round(langkah.Duration*100) / 100,
+				JarakMulaiMeter: math.Round(jarakMulai*100) / 100,
+				Koordinat:       koordinat,
+				NomorKeluar:     langkah.Exit,
+			})
+
+			jarakMulai += langkah.Distance
+		}
+	}
+
+	return hasil
 }
 
 // skorRelatif mengubah jarak atau durasi menjadi skor 0-100.
