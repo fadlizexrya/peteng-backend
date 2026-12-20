@@ -105,6 +105,8 @@ func (c *Client) Kirim(
 				"priority": "high",
 				"notification": map[string]any{
 					"channel_id":    "status_laporan",
+					"icon":          "ic_stat_peteng",
+					"color":         "#172554",
 					"default_sound": true,
 				},
 			},

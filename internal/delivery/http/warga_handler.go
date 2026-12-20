@@ -11,16 +11,24 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"peteng-backend/internal/auth"
 	"peteng-backend/internal/domain"
 	"peteng-backend/internal/usecase"
 )
 
 type WargaHandler struct {
-	usecase *usecase.WargaUsecase
+	usecase        *usecase.WargaUsecase
+	captchaManager *auth.CaptchaManager
 }
 
 func NewWargaHandler(u *usecase.WargaUsecase) *WargaHandler {
 	return &WargaHandler{usecase: u}
+}
+
+// SetCaptchaManager memasang verifikasi token pre-login Google reCAPTCHA
+// supaya login warga juga mewajibkan captcha seperti portal Dishub.
+func (h *WargaHandler) SetCaptchaManager(manager *auth.CaptchaManager) {
+	h.captchaManager = manager
 }
 
 func (h *WargaHandler) GetPelaporDishub(w http.ResponseWriter, r *http.Request) {
@@ -141,6 +149,18 @@ func (h *WargaHandler) Login(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "format_salah", "Format request salah")
 		return
+	}
+
+	if h.captchaManager != nil {
+		preToken := strings.TrimSpace(r.Header.Get("X-Captcha-Token"))
+		if preToken == "" {
+			writeError(w, http.StatusUnauthorized, "captcha_required", "Verifikasi Google reCAPTCHA diperlukan sebelum login.")
+			return
+		}
+		if err := h.captchaManager.ConsumePreLoginToken(preToken); err != nil {
+			writeError(w, http.StatusUnauthorized, "captcha_invalid", err.Error())
+			return
+		}
 	}
 
 	res, err := h.usecase.Login(r.Context(), &req)

@@ -94,6 +94,7 @@ func main() {
 	wargaHandler := deliveryHttp.NewWargaHandler(
 		wargaUsecase,
 	)
+	wargaHandler.SetCaptchaManager(captchaManager)
 
 	// SETUP NOTIFIKASI PUSH (FCM)
 	notifikasiRepo := repository.NewNotifikasiRepository(db)
