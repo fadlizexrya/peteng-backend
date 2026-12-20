@@ -231,9 +231,11 @@ func (h *WargaHandler) RegisterWithGoogle(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	res, err := h.usecase.RegisterWithGoogle(r.Context(), req.IDToken)
+	res, err := h.usecase.RegisterWithGoogle(r.Context(), req.IDToken, req.Password)
 	if err != nil {
 		switch {
+		case errors.Is(err, usecase.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "data_tidak_valid", "Kata sandi PETENG minimal 8 karakter.")
 		case errors.Is(err, usecase.ErrGoogleNotConfigured):
 			writeError(w, http.StatusServiceUnavailable, "google_belum_dikonfigurasi", err.Error())
 		case errors.Is(err, usecase.ErrInvalidGoogleToken):
@@ -248,12 +250,18 @@ func (h *WargaHandler) RegisterWithGoogle(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]interface{}{
-		"status":  "sukses",
-		"message": "Akun berhasil dibuat.",
-		"token":   res.Token,
-		"user":    res.User,
-	})
+	payload := map[string]interface{}{
+		"status":     "sukses",
+		"message":    res.Message,
+		"email":      res.Email,
+		"email_sent": res.EmailSent,
+	}
+
+	if res.DebugCode != "" {
+		payload["debug_code"] = res.DebugCode
+	}
+
+	writeJSON(w, http.StatusCreated, payload)
 }
 
 // SetPassword membuat atau mengubah kata sandi PETENG untuk warga yang login.

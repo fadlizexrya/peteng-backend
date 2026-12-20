@@ -37,6 +37,20 @@ func (r *WargaRepository) EnsureAuthSchema(ctx context.Context) error {
 		`ALTER TABLE public.warga ADD COLUMN IF NOT EXISTS verification_token text`,
 		`ALTER TABLE public.warga ADD COLUMN IF NOT EXISTS verification_expires_at timestamptz`,
 		`ALTER TABLE public.warga ADD COLUMN IF NOT EXISTS verification_attempts integer NOT NULL DEFAULT 0`,
+		`CREATE TABLE IF NOT EXISTS public.warga_pending (
+			id_pending bigserial PRIMARY KEY,
+			nama text NOT NULL DEFAULT '',
+			email text NOT NULL,
+			password_email text NOT NULL,
+			nomor_telepon text NOT NULL DEFAULT '',
+			google_id text,
+			auth_provider text NOT NULL DEFAULT 'local',
+			password_set boolean NOT NULL DEFAULT true,
+			verification_token text,
+			verification_expires_at timestamptz,
+			verification_attempts integer NOT NULL DEFAULT 0,
+			created_at timestamptz NOT NULL DEFAULT now()
+		)`,
 	}
 
 	for _, statement := range statements {
@@ -47,13 +61,28 @@ func (r *WargaRepository) EnsureAuthSchema(ctx context.Context) error {
 
 	// Index unik untuk google_id. Kalau gagal (mis. ada data dobel), jangan
 	// hentikan aplikasi; cukup dilaporkan oleh pemanggil.
-	_, err := r.db.Exec(
+	if _, err := r.db.Exec(
 		ctx,
 		`CREATE UNIQUE INDEX IF NOT EXISTS warga_google_id_unique
 		 ON public.warga (google_id) WHERE google_id IS NOT NULL`,
-	)
+	); err != nil {
+		return err
+	}
 
-	return err
+	pendingIndexes := []string{
+		`CREATE UNIQUE INDEX IF NOT EXISTS warga_pending_email_unique
+		 ON public.warga_pending (lower(email))`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS warga_pending_google_id_unique
+		 ON public.warga_pending (google_id) WHERE google_id IS NOT NULL`,
+	}
+
+	for _, statement := range pendingIndexes {
+		if _, err := r.db.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (r *WargaRepository) CreateWarga(ctx context.Context, warga *domain.Warga) error {
@@ -89,6 +118,219 @@ func (r *WargaRepository) CreateWarga(ctx context.Context, warga *domain.Warga) 
 		nullableString(warga.VerificationToken),
 		warga.VerificationExpiresAt,
 	).Scan(&warga.IDWarga, &warga.CreatedAt)
+}
+
+const pendingWargaColumns = `
+	id_pending,
+	nama,
+	email,
+	password_email,
+	nomor_telepon,
+	google_id,
+	auth_provider,
+	password_set,
+	COALESCE(verification_token, ''),
+	verification_expires_at,
+	COALESCE(verification_attempts, 0),
+	created_at
+`
+
+func (r *WargaRepository) CreatePendingWarga(ctx context.Context, warga *domain.PendingWarga) error {
+	query := `
+		INSERT INTO warga_pending (
+			nama,
+			email,
+			password_email,
+			nomor_telepon,
+			google_id,
+			auth_provider,
+			password_set,
+			verification_token,
+			verification_expires_at,
+			verification_attempts
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0)
+		RETURNING id_pending, created_at
+	`
+
+	return r.db.QueryRow(
+		ctx,
+		query,
+		warga.Nama,
+		warga.Email,
+		warga.PasswordEmail,
+		warga.NomorTelepon,
+		warga.GoogleID,
+		warga.AuthProvider,
+		warga.PasswordSet,
+		nullableString(warga.VerificationToken),
+		warga.VerificationExpiresAt,
+	).Scan(&warga.IDPending, &warga.CreatedAt)
+}
+
+func (r *WargaRepository) UpdatePendingWarga(ctx context.Context, warga *domain.PendingWarga) error {
+	_, err := r.db.Exec(
+		ctx,
+		`UPDATE warga_pending
+		 SET nama = $2,
+		     password_email = $3,
+		     nomor_telepon = $4,
+		     google_id = $5,
+		     auth_provider = $6,
+		     password_set = $7,
+		     verification_token = $8,
+		     verification_expires_at = $9,
+		     verification_attempts = 0
+		 WHERE lower(email) = lower($1)`,
+		warga.Email,
+		warga.Nama,
+		warga.PasswordEmail,
+		warga.NomorTelepon,
+		warga.GoogleID,
+		warga.AuthProvider,
+		warga.PasswordSet,
+		nullableString(warga.VerificationToken),
+		warga.VerificationExpiresAt,
+	)
+	return err
+}
+
+func (r *WargaRepository) GetPendingByEmail(ctx context.Context, email string) (*domain.PendingWarga, error) {
+	query := `SELECT ` + pendingWargaColumns + `
+		FROM warga_pending
+		WHERE lower(email) = lower($1)
+		LIMIT 1
+	`
+
+	return scanPendingWarga(r.db.QueryRow(ctx, query, email))
+}
+
+func (r *WargaRepository) SetPendingVerification(
+	ctx context.Context,
+	email string,
+	tokenHash string,
+	expiresAt time.Time,
+) error {
+	_, err := r.db.Exec(
+		ctx,
+		`UPDATE warga_pending
+		 SET verification_token = $2,
+		     verification_expires_at = $3,
+		     verification_attempts = 0
+		 WHERE lower(email) = lower($1)`,
+		email,
+		tokenHash,
+		expiresAt,
+	)
+	return err
+}
+
+func (r *WargaRepository) IncrementPendingVerificationAttempts(
+	ctx context.Context,
+	email string,
+) (int, error) {
+	var attempts int
+
+	err := r.db.QueryRow(
+		ctx,
+		`UPDATE warga_pending
+		 SET verification_attempts = COALESCE(verification_attempts, 0) + 1
+		 WHERE lower(email) = lower($1)
+		 RETURNING verification_attempts`,
+		email,
+	).Scan(&attempts)
+
+	return attempts, err
+}
+
+func (r *WargaRepository) ClearPendingVerification(ctx context.Context, email string) error {
+	_, err := r.db.Exec(
+		ctx,
+		`UPDATE warga_pending
+		 SET verification_token = NULL,
+		     verification_expires_at = NULL
+		 WHERE lower(email) = lower($1)`,
+		email,
+	)
+	return err
+}
+
+// ActivatePendingWarga memindahkan data pendaftaran yang sudah terverifikasi
+// OTP ke tabel warga dalam satu transaksi, lalu menghapus baris pending.
+func (r *WargaRepository) ActivatePendingWarga(ctx context.Context, email string) (*domain.Warga, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	pending, err := scanPendingWarga(
+		tx.QueryRow(
+			ctx,
+			`SELECT `+pendingWargaColumns+`
+			 FROM warga_pending
+			 WHERE lower(email) = lower($1)
+			 FOR UPDATE`,
+			email,
+		),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	warga := &domain.Warga{
+		Nama:          pending.Nama,
+		Email:         pending.Email,
+		PasswordEmail: pending.PasswordEmail,
+		NomorTelepon:  pending.NomorTelepon,
+		EmailVerified: true,
+		GoogleID:      pending.GoogleID,
+		AuthProvider:  pending.AuthProvider,
+		PasswordSet:   pending.PasswordSet,
+	}
+
+	err = tx.QueryRow(
+		ctx,
+		`INSERT INTO warga (
+			nama,
+			email,
+			password_email,
+			nomor_telepon,
+			email_verified,
+			google_id,
+			auth_provider,
+			password_set,
+			verification_token,
+			verification_expires_at,
+			verification_attempts
+		)
+		VALUES ($1, $2, $3, $4, true, $5, $6, $7, NULL, NULL, 0)
+		RETURNING id_warga, created_at`,
+		warga.Nama,
+		warga.Email,
+		warga.PasswordEmail,
+		warga.NomorTelepon,
+		warga.GoogleID,
+		warga.AuthProvider,
+		warga.PasswordSet,
+	).Scan(&warga.IDWarga, &warga.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.Exec(
+		ctx,
+		`DELETE FROM warga_pending WHERE lower(email) = lower($1)`,
+		email,
+	); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	return warga, nil
 }
 
 func (r *WargaRepository) GetPelaporByID(ctx context.Context, idWarga int) (*domain.PelaporProfil, error) {
@@ -325,6 +567,35 @@ func scanWarga(row pgx.Row) (*domain.Warga, error) {
 		&warga.PasswordEmail,
 		&warga.NomorTelepon,
 		&warga.EmailVerified,
+		&warga.GoogleID,
+		&warga.AuthProvider,
+		&warga.PasswordSet,
+		&warga.VerificationToken,
+		&warga.VerificationExpiresAt,
+		&warga.VerificationAttempts,
+		&warga.CreatedAt,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return &warga, nil
+}
+
+func scanPendingWarga(row pgx.Row) (*domain.PendingWarga, error) {
+	var warga domain.PendingWarga
+
+	err := row.Scan(
+		&warga.IDPending,
+		&warga.Nama,
+		&warga.Email,
+		&warga.PasswordEmail,
+		&warga.NomorTelepon,
 		&warga.GoogleID,
 		&warga.AuthProvider,
 		&warga.PasswordSet,

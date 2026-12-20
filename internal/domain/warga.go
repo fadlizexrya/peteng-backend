@@ -20,6 +20,22 @@ type Warga struct {
 	VerificationAttempts  int        `json:"-"`
 }
 
+type PendingWarga struct {
+	IDPending     int
+	Nama          string
+	Email         string
+	PasswordEmail string
+	NomorTelepon  string
+	GoogleID      *string
+	AuthProvider  string
+	PasswordSet   bool
+
+	VerificationToken     string
+	VerificationExpiresAt *time.Time
+	VerificationAttempts  int
+	CreatedAt             time.Time
+}
+
 type RegisterReq struct {
 	Nama         string `json:"nama"`
 	Email        string `json:"email"`
@@ -42,7 +58,8 @@ type ResendVerificationReq struct {
 }
 
 type GoogleAuthReq struct {
-	IDToken string `json:"id_token"`
+	IDToken  string `json:"id_token"`
+	Password string `json:"password"`
 }
 
 type SetPasswordReq struct {
