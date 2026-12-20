@@ -124,6 +124,12 @@ func main() {
 
 	// SETUP VALIDASI AI
 	validasiAIRepo := repository.NewValidasiAIRepository(db)
+	if err := validasiAIRepo.EnsureSchema(context.Background()); err != nil {
+		log.Printf(
+			"Peringatan: gagal menyiapkan indeks validasi AI: %v",
+			err,
+		)
+	}
 	aiClient := usecase.NewHTTPAIServiceClient(os.Getenv("AI_SERVICE_URL"))
 	validasiAIUsecase := usecase.NewValidasiAIUsecase(validasiAIRepo, aiClient)
 	validasiAIUsecase.SetNotifier(notifikasiUsecase)
@@ -467,6 +473,16 @@ func main() {
 			)
 
 			r.Get(
+				"/laporan/{id_laporan}/foto",
+				laporanHandler.GetFotoLaporan,
+			)
+
+			r.Get(
+				"/laporan/{id_laporan}/foto-bukti",
+				laporanHandler.GetFotoBuktiLaporan,
+			)
+
+			r.Get(
 				"/warga/{id_warga}",
 				wargaHandler.GetPelaporDishub,
 			)
@@ -507,6 +523,11 @@ func main() {
 			r.Post(
 				"/artikel",
 				artikelHandler.Create,
+			)
+
+			r.Put(
+				"/artikel/{id_artikel}",
+				artikelHandler.Update,
 			)
 
 			r.Delete(

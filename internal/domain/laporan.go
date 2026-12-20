@@ -8,24 +8,24 @@ import (
 )
 
 type Laporan struct {
-	IDLaporan           string      `json:"id_laporan"`
-	NomorLaporan        string      `json:"nomor_laporan"`
-	IDWarga             int         `json:"id_warga"`
-	Foto                string      `json:"foto"`
-	Latitude            float64     `json:"latitude"`
-	Longitude           float64     `json:"longitude"`
-	KeteranganLokasi    string      `json:"keterangan_lokasi"`
-	Kategori            string      `json:"kategori"`
-	TingkatKegelapan    int16       `json:"tingkat_kegelapan"`
-	Deskripsi           string      `json:"deskripsi"`
-	Status              string      `json:"status"`
-	StatusPenanganan    string      `json:"status_penanganan"`
-	KondisiPenerangan   string      `json:"kondisi_penerangan"`
-	CatatanPenanganan   string      `json:"catatan_penanganan"`
-	FotoBukti           string      `json:"foto_bukti,omitempty"`
-	FotoBuktiURL        string      `json:"foto_bukti_url,omitempty"`
-	IDArtikel           string      `json:"id_artikel,omitempty"`
-	SudahDipublikasikan bool        `json:"sudah_dipublikasikan"`
+	IDLaporan           string          `json:"id_laporan"`
+	NomorLaporan        string          `json:"nomor_laporan"`
+	IDWarga             int             `json:"id_warga"`
+	Foto                string          `json:"foto"`
+	Latitude            float64         `json:"latitude"`
+	Longitude           float64         `json:"longitude"`
+	KeteranganLokasi    string          `json:"keterangan_lokasi"`
+	Kategori            string          `json:"kategori"`
+	TingkatKegelapan    int16           `json:"tingkat_kegelapan"`
+	Deskripsi           string          `json:"deskripsi"`
+	Status              string          `json:"status"`
+	StatusPenanganan    string          `json:"status_penanganan"`
+	KondisiPenerangan   string          `json:"kondisi_penerangan"`
+	CatatanPenanganan   string          `json:"catatan_penanganan"`
+	FotoBukti           string          `json:"foto_bukti,omitempty"`
+	FotoBuktiURL        string          `json:"foto_bukti_url,omitempty"`
+	IDArtikel           string          `json:"id_artikel,omitempty"`
+	SudahDipublikasikan bool            `json:"sudah_dipublikasikan"`
 	TanggalPenanganan   *time.Time      `json:"tanggal_penanganan,omitempty"`
 	TanggalLaporan      time.Time       `json:"tanggal_laporan"`
 	UpdatedAt           time.Time       `json:"updated_at"`
@@ -48,6 +48,63 @@ type LaporanReq struct {
 	Kategori         string  `json:"kategori"`
 	TingkatKegelapan int16   `json:"tingkat_kegelapan"`
 	Deskripsi        string  `json:"deskripsi"`
+}
+
+// LaporanListParams memuat filter, urutan, dan pagination daftar laporan Dishub.
+type LaporanListParams struct {
+	Page     int
+	Limit    int
+	Search   string
+	Kategori string
+	Status   string
+	Order    string
+}
+
+// LaporanRingkas adalah representasi daftar laporan Dishub tanpa foto Base64.
+type LaporanRingkas struct {
+	IDLaporan           string             `json:"id_laporan"`
+	NomorLaporan        string             `json:"nomor_laporan"`
+	IDWarga             int                `json:"id_warga"`
+	Latitude            float64            `json:"latitude"`
+	Longitude           float64            `json:"longitude"`
+	KeteranganLokasi    string             `json:"keterangan_lokasi"`
+	Kategori            string             `json:"kategori"`
+	TingkatKegelapan    int16              `json:"tingkat_kegelapan"`
+	Deskripsi           string             `json:"deskripsi"`
+	Status              string             `json:"status"`
+	StatusPenanganan    string             `json:"status_penanganan"`
+	KondisiPenerangan   string             `json:"kondisi_penerangan"`
+	CatatanPenanganan   string             `json:"catatan_penanganan"`
+	TanggalPenanganan   *time.Time         `json:"tanggal_penanganan,omitempty"`
+	TanggalLaporan      time.Time          `json:"tanggal_laporan"`
+	UpdatedAt           time.Time          `json:"updated_at"`
+	IDArtikel           string             `json:"id_artikel,omitempty"`
+	SudahDipublikasikan bool               `json:"sudah_dipublikasikan"`
+	AdaFoto             bool               `json:"ada_foto"`
+	AdaFotoBukti        bool               `json:"ada_foto_bukti"`
+	FotoURL             string             `json:"foto_url,omitempty"`
+	FotoBuktiURL        string             `json:"foto_bukti_url,omitempty"`
+	Pelapor             *PelaporRingkas    `json:"pelapor,omitempty"`
+	HasilValidasiAI     *ValidasiAIRingkas `json:"hasil_validasi_ai,omitempty"`
+}
+
+// LaporanStats merangkum jumlah laporan per status untuk dashboard Dishub.
+type LaporanStats struct {
+	Total            int `json:"total"`
+	MenungguValidasi int `json:"menunggu_validasi"`
+	DalamPenanganan  int `json:"dalam_penanganan"`
+	SelesaiDitangani int `json:"selesai_ditangani"`
+	TidakValid       int `json:"tidak_valid"`
+}
+
+// LaporanListMeta memuat informasi pagination dan statistik daftar laporan.
+type LaporanListMeta struct {
+	Total      int          `json:"total"`
+	Page       int          `json:"page"`
+	Limit      int          `json:"limit"`
+	TotalPages int          `json:"total_pages"`
+	HasMore    bool         `json:"has_more"`
+	Stats      LaporanStats `json:"stats"`
 }
 
 // PelaporProfil memuat identitas dasar warga pemilik laporan untuk petugas

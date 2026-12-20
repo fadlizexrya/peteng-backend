@@ -78,20 +78,11 @@ func normalisasiArtikelReq(
 	sumberURL := strings.TrimSpace(req.SumberURL)
 	kategori := strings.ToUpper(strings.TrimSpace(req.Kategori))
 
-	if len([]rune(judul)) < 5 {
-		return nil, errors.New("judul artikel minimal 5 karakter")
+	if judul == "" {
+		return nil, errors.New("judul artikel wajib diisi")
 	}
-	if len(judul) > 150 {
-		return nil, errors.New("judul artikel maksimal 150 karakter")
-	}
-	if len([]rune(isi)) < 20 {
-		return nil, errors.New("isi artikel minimal 20 karakter")
-	}
-	if len(isi) > 5000 {
-		return nil, errors.New("isi artikel maksimal 5000 karakter")
-	}
-	if len(lokasi) > 150 {
-		return nil, errors.New("lokasi artikel maksimal 150 karakter")
+	if isi == "" {
+		return nil, errors.New("isi artikel wajib diisi")
 	}
 
 	switch kategori {
@@ -116,6 +107,27 @@ func normalisasiArtikelReq(
 		Isi:       isi,
 		SumberURL: sumberURL,
 	}, nil
+}
+
+// PerbaruiArtikel memperbarui artikel yang sudah tersimpan, baik artikel
+// perbaikan maupun artikel eksternal, tanpa mengubah relasi laporan maupun
+// tanggal terbitnya.
+func (u *ArtikelUsecase) PerbaruiArtikel(
+	ctx context.Context,
+	idArtikel string,
+	req *domain.ArtikelReq,
+) (*domain.Artikel, error) {
+	idArtikel = strings.TrimSpace(idArtikel)
+	if idArtikel == "" {
+		return nil, errors.New("ID artikel wajib diisi")
+	}
+
+	normal, err := normalisasiArtikelReq(req)
+	if err != nil {
+		return nil, err
+	}
+
+	return u.repo.Update(ctx, idArtikel, normal)
 }
 
 func (u *ArtikelUsecase) HapusArtikel(
