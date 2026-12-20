@@ -290,6 +290,37 @@ func (r *ArtikelRepository) AmbilFoto(
 	return foto, nil
 }
 
+// Update memperbarui isi artikel yang sudah tersimpan tanpa mengubah
+// keterkaitannya dengan laporan, tanggal terbit, maupun waktu pembuatan.
+func (r *ArtikelRepository) Update(
+	ctx context.Context,
+	idArtikel string,
+	req *domain.ArtikelReq,
+) (*domain.Artikel, error) {
+	var updatedID string
+	err := r.db.QueryRow(ctx, `
+		UPDATE artikel
+		SET judul = $2,
+			kategori = $3,
+			lokasi = $4,
+			isi = $5,
+			sumber_url = $6
+		WHERE id_artikel = $1
+		RETURNING id_artikel
+	`,
+		idArtikel,
+		req.Judul,
+		req.Kategori,
+		req.Lokasi,
+		req.Isi,
+		req.SumberURL,
+	).Scan(&updatedID)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetByID(ctx, updatedID)
+}
+
 // Delete menghapus artikel. Setelah dihapus, laporan terkait bisa
 // dipublikasikan ulang bila diperlukan.
 func (r *ArtikelRepository) Delete(ctx context.Context, idArtikel string) error {

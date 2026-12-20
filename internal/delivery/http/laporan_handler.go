@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -205,12 +206,51 @@ func (h *LaporanHandler) GetDetailDishub(
 	})
 }
 
+func parseLaporanListParams(r *http.Request) (domain.LaporanListParams, error) {
+	query := r.URL.Query()
+	params := domain.LaporanListParams{
+		Page:     1,
+		Search:   strings.TrimSpace(query.Get("search")),
+		Kategori: strings.TrimSpace(query.Get("kategori")),
+		Status:   strings.TrimSpace(query.Get("status")),
+		Order:    strings.TrimSpace(query.Get("sort")),
+	}
+	if params.Order == "" {
+		params.Order = strings.TrimSpace(query.Get("order"))
+	}
+	if params.Order != "" && params.Order != "newest" && params.Order != "oldest" {
+		return params, errors.New("parameter sort harus newest atau oldest")
+	}
+
+	if rawPage := strings.TrimSpace(query.Get("page")); rawPage != "" {
+		page, err := strconv.Atoi(rawPage)
+		if err != nil || page < 1 {
+			return params, errors.New("parameter page harus bilangan bulat positif")
+		}
+		params.Page = page
+	}
+	if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || limit < 1 || limit > 500 {
+			return params, errors.New("parameter limit harus bernilai 1 sampai 500")
+		}
+		params.Limit = limit
+	}
+	return params, nil
+}
+
 // GET /api/dinas/laporan
 func (h *LaporanHandler) GetAllForDishub(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
-	laporans, err := h.usecase.DaftarSemuaLaporan(r.Context())
+	params, err := parseLaporanListParams(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	laporans, meta, err := h.usecase.DaftarLaporanRingkas(r.Context(), params)
 	if err != nil {
 		log.Printf("gagal mengambil daftar laporan untuk dishub: %v", err)
 
@@ -231,7 +271,53 @@ func (h *LaporanHandler) GetAllForDishub(
 		"status":  "sukses",
 		"message": "Daftar laporan berhasil diambil",
 		"data":    laporans,
+		"meta":    meta,
 	})
+}
+
+// GET /api/dinas/laporan/{id_laporan}/foto
+func (h *LaporanHandler) GetFotoLaporan(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	h.serveFotoLaporan(w, r, "foto")
+}
+
+// GET /api/dinas/laporan/{id_laporan}/foto-bukti
+func (h *LaporanHandler) GetFotoBuktiLaporan(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	h.serveFotoLaporan(w, r, "bukti")
+}
+
+func (h *LaporanHandler) serveFotoLaporan(
+	w http.ResponseWriter,
+	r *http.Request,
+	jenis string,
+) {
+	idLaporan := chi.URLParam(r, "id_laporan")
+	if strings.TrimSpace(idLaporan) == "" {
+		writeJSONError(w, http.StatusBadRequest, "ID laporan wajib diisi")
+		return
+	}
+
+	data, contentType, err := h.usecase.AmbilFotoLaporan(r.Context(), idLaporan, jenis)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSONError(w, http.StatusNotFound, "Foto laporan tidak tersedia")
+			return
+		}
+		log.Printf("gagal mengambil foto laporan %s (%s): %v", idLaporan, jenis, err)
+		writeJSONError(w, http.StatusNotFound, "Foto laporan tidak tersedia")
+		return
+	}
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 // PATCH /api/dinas/laporan/{id_laporan}/status

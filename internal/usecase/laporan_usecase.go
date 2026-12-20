@@ -146,15 +146,68 @@ func (u *LaporanUsecase) DaftarLaporanWarga(
 }
 
 func (u *LaporanUsecase) attachAIResults(ctx context.Context, laporans []domain.Laporan) error {
-	if u.validasiRepo == nil {
+	if u.validasiRepo == nil || len(laporans) == 0 {
 		return nil
 	}
+	ids := make([]string, 0, len(laporans))
+	seen := make(map[string]struct{}, len(laporans))
 	for i := range laporans {
-		hasil, err := u.validasiRepo.GetTerbaru(ctx, laporans[i].IDLaporan)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
+		id := laporans[i].IDLaporan
+		if id == "" {
+			continue
 		}
-		laporans[i].HasilValidasiAI = hasil
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	hasilMap, err := u.validasiRepo.GetTerbaruMapByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range laporans {
+		if hasil, ok := hasilMap[laporans[i].IDLaporan]; ok {
+			laporans[i].HasilValidasiAI = hasil
+		}
+	}
+	return nil
+}
+
+func (u *LaporanUsecase) attachAIResultsRingkas(
+	ctx context.Context,
+	laporans []domain.LaporanRingkas,
+) error {
+	if u.validasiRepo == nil || len(laporans) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(laporans))
+	seen := make(map[string]struct{}, len(laporans))
+	for i := range laporans {
+		id := laporans[i].IDLaporan
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	hasilMap, err := u.validasiRepo.GetTerbaruRingkasMapByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range laporans {
+		if hasil, ok := hasilMap[laporans[i].IDLaporan]; ok {
+			laporans[i].HasilValidasiAI = hasil
+		}
 	}
 	return nil
 }
@@ -215,7 +268,6 @@ func (u *LaporanUsecase) DetailLaporanDishub(
 	if err != nil {
 		return nil, err
 	}
-
 	if u.validasiRepo != nil {
 		hasil, err := u.validasiRepo.GetTerbaru(ctx, laporan.IDLaporan)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -260,6 +312,108 @@ func (u *LaporanUsecase) DaftarSemuaLaporan(
 		return nil, err
 	}
 	return laporans, nil
+}
+
+// DaftarLaporanRingkas mengambil daftar laporan Dishub dalam bentuk ringkas:
+// tanpa foto Base64, tanpa duplikasi foto_bukti_url, dan dengan hasil validasi
+// AI yang diambil secara batch. Pagination/filter bersifat opsional.
+func (u *LaporanUsecase) DaftarLaporanRingkas(
+	ctx context.Context,
+	params domain.LaporanListParams,
+) ([]domain.LaporanRingkas, domain.LaporanListMeta, error) {
+	if params.Page < 1 {
+		params.Page = 1
+	}
+	if params.Limit < 0 {
+		params.Limit = 0
+	}
+
+	laporans, err := u.laporanRepo.ListRingkas(ctx, params)
+	if err != nil {
+		return nil, domain.LaporanListMeta{}, err
+	}
+	if err := u.attachAIResultsRingkas(ctx, laporans); err != nil {
+		return nil, domain.LaporanListMeta{}, err
+	}
+
+	hasFilter := strings.TrimSpace(params.Search) != "" ||
+		(strings.TrimSpace(params.Kategori) != "" && !strings.EqualFold(strings.TrimSpace(params.Kategori), "semua")) ||
+		(strings.TrimSpace(params.Status) != "" && !strings.EqualFold(strings.TrimSpace(params.Status), "semua"))
+
+	var stats domain.LaporanStats
+	total := len(laporans)
+
+	if hasFilter || params.Limit > 0 {
+		if hasFilter {
+			total, err = u.laporanRepo.CountRingkas(ctx, params)
+			if err != nil {
+				return nil, domain.LaporanListMeta{}, err
+			}
+		}
+		stats, err = u.laporanRepo.GetLaporanStats(ctx)
+		if err != nil {
+			return nil, domain.LaporanListMeta{}, err
+		}
+		if !hasFilter {
+			total = stats.Total
+		}
+	} else {
+		stats = hitungStatsLaporanRingkas(laporans)
+	}
+
+	meta := domain.LaporanListMeta{
+		Total:      total,
+		Page:       params.Page,
+		Limit:      params.Limit,
+		TotalPages: 1,
+		HasMore:    false,
+		Stats:      stats,
+	}
+	if params.Limit > 0 {
+		meta.TotalPages = (total + params.Limit - 1) / params.Limit
+		if meta.TotalPages < 1 {
+			meta.TotalPages = 1
+		}
+		meta.HasMore = params.Page*params.Limit < total
+	}
+
+	return laporans, meta, nil
+}
+
+func hitungStatsLaporanRingkas(laporans []domain.LaporanRingkas) domain.LaporanStats {
+	stats := domain.LaporanStats{Total: len(laporans)}
+	for i := range laporans {
+		switch laporans[i].Status {
+		case "diajukan", "diproses_ai":
+			stats.MenungguValidasi++
+		case "diproses":
+			stats.DalamPenanganan++
+		case "selesai":
+			stats.SelesaiDitangani++
+		case "ditolak":
+			stats.TidakValid++
+		}
+	}
+	return stats
+}
+
+// AmbilFotoLaporan mengambil foto laporan/bukti sebagai byte gambar.
+func (u *LaporanUsecase) AmbilFotoLaporan(
+	ctx context.Context,
+	idLaporan string,
+	jenis string,
+) ([]byte, string, error) {
+	if strings.TrimSpace(idLaporan) == "" {
+		return nil, "", errors.New("id laporan wajib diisi")
+	}
+	raw, err := u.laporanRepo.GetFotoLaporan(ctx, idLaporan, jenis)
+	if err != nil {
+		return nil, "", err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, "", pgx.ErrNoRows
+	}
+	return DecodeStoredPhoto(raw)
 }
 
 func (u *LaporanUsecase) attachPelaporRingkas(ctx context.Context, laporans []domain.Laporan) error {
@@ -383,8 +537,8 @@ func (u *LaporanUsecase) SimpanBuktiPenanganan(
 	}
 
 	catatan := strings.TrimSpace(req.CatatanPenanganan)
-	if len([]rune(catatan)) < 3 {
-		return nil, errors.New("catatan penanganan minimal 3 karakter")
+	if catatan == "" {
+		return nil, errors.New("catatan penanganan wajib diisi")
 	}
 
 	kondisi := req.KondisiPenerangan
@@ -449,6 +603,9 @@ func (u *LaporanUsecase) PublikasikanPerbaikan(
 	laporan, err := u.laporanRepo.GetByID(ctx, idLaporan)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(laporan.KeteranganLokasi) == "" {
+		return nil, errors.New("lokasi laporan wajib tersedia sebelum publikasi")
 	}
 
 	if err := domain.ValidasiPublikasiPerbaikan(

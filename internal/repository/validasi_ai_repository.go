@@ -21,6 +21,16 @@ func NewValidasiAIRepository(db *pgxpool.Pool) *ValidasiAIRepository {
 	return &ValidasiAIRepository{db: db}
 }
 
+// EnsureSchema menambahkan indeks pendukung pengambilan hasil validasi terbaru
+// per laporan tanpa duplikat.
+func (r *ValidasiAIRepository) EnsureSchema(ctx context.Context) error {
+	_, err := r.db.Exec(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_validasi_ai_laporan_tanggal
+		ON validasi_ai (id_laporan, tanggal_validasi DESC)
+	`)
+	return err
+}
+
 // Memulai validasi dengan mengubah status diajukan menjadi diproses_ai.
 func (r *ValidasiAIRepository) MulaiValidasi(
 	ctx context.Context,
@@ -220,7 +230,7 @@ func (r *ValidasiAIRepository) SimpanHasilMock(
 
 		_, err = tx.Exec(ctx, `
 			INSERT INTO public.lokasi (alamat, latitude, longitude)
-			SELECT $1, $2, $3
+			SELECT $1::varchar, $2::double precision, $3::double precision
 			WHERE NOT EXISTS (
 				SELECT 1
 				FROM public.lokasi
@@ -387,7 +397,7 @@ func (r *ValidasiAIRepository) SimpanHasilAI(
 
 		_, err = tx.Exec(ctx, `
 			INSERT INTO public.lokasi (alamat, latitude, longitude)
-			SELECT $1, $2, $3
+			SELECT $1::varchar, $2::double precision, $3::double precision
 		WHERE NOT EXISTS (
 			SELECT 1
 			FROM public.lokasi
@@ -508,4 +518,185 @@ func (r *ValidasiAIRepository) GetTerbaru(
 		hasil.AnalisisAI = &analisis
 	}
 	return &hasil, nil
+}
+
+// GetTerbaruMapByIDs mengambil hasil validasi AI terbaru untuk banyak laporan
+// sekaligus dalam satu query (menghindari N+1).
+func (r *ValidasiAIRepository) GetTerbaruMapByIDs(
+	ctx context.Context,
+	ids []string,
+) (map[string]*domain.ValidasiAI, error) {
+	result := make(map[string]*domain.ValidasiAI, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+
+	rows, err := r.db.Query(ctx, `
+		SELECT DISTINCT ON (v.id_laporan)
+			v.id_validasi,
+			v.id_laporan,
+			v.hasil_validasi,
+			v.tingkat_kegelapan_ai,
+			v.cnn_confidence,
+			v.objek_terdeteksi,
+			v.catatan,
+			v.model_version,
+			v.tanggal_validasi,
+			a.request_id,
+			a.ai_status,
+			a.photo_status,
+			a.lighting_class,
+			a.confidence,
+			a.model_version,
+			a.pesan,
+			a.response_json,
+			a.tanggal_proses
+		FROM validasi_ai v
+		LEFT JOIN LATERAL (
+			SELECT request_id, ai_status, photo_status, lighting_class, confidence,
+			       model_version, pesan, response_json, tanggal_proses
+			FROM riwayat_hasil_ai
+			WHERE id_laporan = v.id_laporan
+			ORDER BY tanggal_proses DESC
+			LIMIT 1
+		) a ON TRUE
+		WHERE v.id_laporan = ANY($1::uuid[])
+		ORDER BY v.id_laporan, v.tanggal_validasi DESC
+	`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var hasil domain.ValidasiAI
+		var objekJSON []byte
+		var analisis domain.RiwayatHasilAI
+		var requestID, aiStatus, modelVersion *string
+
+		if err := rows.Scan(
+			&hasil.IDValidasi,
+			&hasil.IDLaporan,
+			&hasil.HasilValidasi,
+			&hasil.TingkatKegelapanAI,
+			&hasil.CNNConfidence,
+			&objekJSON,
+			&hasil.Catatan,
+			&hasil.ModelVersion,
+			&hasil.TanggalValidasi,
+			&requestID,
+			&aiStatus,
+			&analisis.PhotoStatus,
+			&analisis.LightingClass,
+			&analisis.Confidence,
+			&modelVersion,
+			&analisis.Pesan,
+			&analisis.ResponseJSON,
+			&analisis.TanggalProses,
+		); err != nil {
+			return nil, err
+		}
+
+		hasil.ObjekTerdeteksi = json.RawMessage(objekJSON)
+		if requestID != nil && aiStatus != nil {
+			analisis.RequestID = *requestID
+			analisis.AIStatus = *aiStatus
+			if modelVersion != nil {
+				analisis.ModelVersion = modelVersion
+			}
+			hasil.AnalisisAI = &analisis
+		}
+		item := hasil
+		result[item.IDLaporan] = &item
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// GetTerbaruRingkasMapByIDs mengambil ringkasan hasil validasi AI terbaru untuk
+// banyak laporan sekaligus tanpa ResponseJSON mentah dan objek terdeteksi.
+func (r *ValidasiAIRepository) GetTerbaruRingkasMapByIDs(
+	ctx context.Context,
+	ids []string,
+) (map[string]*domain.ValidasiAIRingkas, error) {
+	result := make(map[string]*domain.ValidasiAIRingkas, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+
+	rows, err := r.db.Query(ctx, `
+		SELECT DISTINCT ON (v.id_laporan)
+			v.id_validasi,
+			v.id_laporan,
+			v.hasil_validasi,
+			v.tingkat_kegelapan_ai,
+			v.cnn_confidence,
+			v.catatan,
+			v.model_version,
+			v.tanggal_validasi,
+			a.request_id,
+			a.ai_status,
+			a.photo_status,
+			a.lighting_class,
+			a.confidence,
+			a.model_version,
+			a.pesan,
+			a.tanggal_proses
+		FROM validasi_ai v
+		LEFT JOIN LATERAL (
+			SELECT request_id, ai_status, photo_status, lighting_class, confidence,
+			       model_version, pesan, tanggal_proses
+			FROM riwayat_hasil_ai
+			WHERE id_laporan = v.id_laporan
+			ORDER BY tanggal_proses DESC
+			LIMIT 1
+		) a ON TRUE
+		WHERE v.id_laporan = ANY($1::uuid[])
+		ORDER BY v.id_laporan, v.tanggal_validasi DESC
+	`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var hasil domain.ValidasiAIRingkas
+		var analisis domain.RiwayatHasilAIRingkas
+		var requestID, aiStatus *string
+
+		if err := rows.Scan(
+			&hasil.IDValidasi,
+			&hasil.IDLaporan,
+			&hasil.HasilValidasi,
+			&hasil.TingkatKegelapanAI,
+			&hasil.CNNConfidence,
+			&hasil.Catatan,
+			&hasil.ModelVersion,
+			&hasil.TanggalValidasi,
+			&requestID,
+			&aiStatus,
+			&analisis.PhotoStatus,
+			&analisis.LightingClass,
+			&analisis.Confidence,
+			&analisis.ModelVersion,
+			&analisis.Pesan,
+			&analisis.TanggalProses,
+		); err != nil {
+			return nil, err
+		}
+
+		if requestID != nil && aiStatus != nil {
+			analisis.RequestID = *requestID
+			analisis.AIStatus = *aiStatus
+			hasil.AnalisisAI = &analisis
+		}
+		item := hasil
+		result[item.IDLaporan] = &item
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }

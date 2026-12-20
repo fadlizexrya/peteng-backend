@@ -238,3 +238,14 @@ func mapRecaptchaErrorCodes(codes []string) string {
 	}
 	return "verifikasi Google reCAPTCHA gagal, silakan coba lagi"
 }
+
+func NewWebRecaptchaVerifierFromEnv() *RecaptchaVerifier {
+    secret := strings.TrimSpace(os.Getenv("RECAPTCHA_WEB_SECRET_KEY"))
+    rawHosts := strings.TrimSpace(os.Getenv("RECAPTCHA_ALLOWED_HOSTNAMES"))
+
+    if rawHosts == "" {
+        rawHosts = "localhost,127.0.0.1"
+    }
+
+    return NewRecaptchaVerifier(secret, parseHostnameList(rawHosts))
+}

@@ -32,9 +32,10 @@ var (
 	ErrInvalidInput          = errors.New("data pendaftaran tidak valid")
 	ErrEmailRegistered       = errors.New("email sudah terdaftar")
 	ErrEmailNotVerified      = errors.New("email belum diverifikasi. Cek kotak masuk email kamu")
-	ErrUserNotFound          = errors.New("email tidak ditemukan")
-	ErrWrongPassword         = errors.New("password salah")
-	ErrGoogleAccount         = errors.New("akun ini terdaftar dengan Google. Silakan masuk dengan Google")
+	ErrUserNotFound          = errors.New("Akun belum terdaftar. Silakan Sign Up terlebih dahulu.")
+	ErrWrongPassword         = errors.New("Password salah")
+	ErrInvalidOldPassword    = errors.New("Kata sandi saat ini tidak sesuai.")
+	ErrGoogleAccount         = errors.New("Akun ini terdaftar dengan Google. Silakan masuk dengan Google, lalu atur kata sandi PETENG di Profil.")
 	ErrInvalidCode           = errors.New("kode verifikasi salah")
 	ErrCodeExpired           = errors.New("kode verifikasi sudah kedaluwarsa. Minta kode baru")
 	ErrTooManyAttempts       = errors.New("terlalu banyak percobaan. Minta kode verifikasi baru")
@@ -125,20 +126,42 @@ func (u *WargaUsecase) Register(
 		return nil, err
 	}
 
-	warga := &domain.Warga{
+	// Data pendaftaran baru disimpan di warga_pending, belum masuk tabel warga.
+	pending := &domain.PendingWarga{
 		Nama:          nama,
 		Email:         email,
 		PasswordEmail: string(hashedPassword),
 		NomorTelepon:  telepon,
-		EmailVerified: false,
 		AuthProvider:  "local",
+		PasswordSet:   true,
 	}
 
-	if err := u.repo.CreateWarga(ctx, warga); err != nil {
+	existingPending, err := u.repo.GetPendingByEmail(ctx, email)
+	if err == nil {
+		existingPending.Nama = nama
+		existingPending.PasswordEmail = string(hashedPassword)
+		existingPending.NomorTelepon = telepon
+		existingPending.GoogleID = nil
+		existingPending.AuthProvider = "local"
+		existingPending.PasswordSet = true
+		pending = existingPending
+
+		if err := u.repo.UpdatePendingWarga(ctx, pending); err != nil {
+			return nil, err
+		}
+	} else if errors.Is(err, repository.ErrNotFound) {
+		if err := u.repo.CreatePendingWarga(ctx, pending); err != nil {
+			return nil, err
+		}
+	} else {
 		return nil, err
 	}
 
-	return u.issueAndSend(ctx, warga, "Akun berhasil dibuat. Kode verifikasi sudah dikirim ke email kamu.")
+	return u.issueAndSendPending(
+		ctx,
+		pending,
+		"Kode verifikasi sudah dikirim ke email kamu. Selesaikan verifikasi OTP untuk mengaktifkan akun.",
+	)
 }
 
 func (u *WargaUsecase) VerifyEmail(
@@ -152,6 +175,17 @@ func (u *WargaUsecase) VerifyEmail(
 		return nil, ErrInvalidCode
 	}
 
+	// Pendaftaran baru berada di tabel pending sampai OTP berhasil.
+	pending, err := u.repo.GetPendingByEmail(ctx, email)
+	if err == nil {
+		return u.verifyPendingEmail(ctx, pending, code)
+	}
+	if !errors.Is(err, repository.ErrNotFound) {
+		return nil, err
+	}
+
+	// Fallback untuk akun lama yang sudah sempat masuk tabel warga sebelum
+	// alur warga_pending diterapkan.
 	warga, err := u.repo.GetByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
@@ -204,6 +238,49 @@ func (u *WargaUsecase) VerifyEmail(
 	return warga, nil
 }
 
+func (u *WargaUsecase) verifyPendingEmail(
+	ctx context.Context,
+	pending *domain.PendingWarga,
+	code string,
+) (*domain.Warga, error) {
+	if pending.VerificationToken == "" || pending.VerificationExpiresAt == nil {
+		return nil, ErrInvalidCode
+	}
+
+	if time.Now().After(*pending.VerificationExpiresAt) {
+		return nil, ErrCodeExpired
+	}
+
+	if pending.VerificationAttempts >= maxVerificationTries {
+		_ = u.repo.ClearPendingVerification(ctx, pending.Email)
+		return nil, ErrTooManyAttempts
+	}
+
+	expected := u.hashCode(pending.Email, code)
+
+	if !hmac.Equal([]byte(expected), []byte(pending.VerificationToken)) {
+		attempts, err := u.repo.IncrementPendingVerificationAttempts(ctx, pending.Email)
+		if err == nil && attempts >= maxVerificationTries {
+			_ = u.repo.ClearPendingVerification(ctx, pending.Email)
+			return nil, ErrTooManyAttempts
+		}
+
+		return nil, ErrInvalidCode
+	}
+
+	warga, err := u.repo.ActivatePendingWarga(ctx, pending.Email)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrInvalidCode
+		}
+		return nil, err
+	}
+
+	warga.PasswordEmail = ""
+
+	return warga, nil
+}
+
 func (u *WargaUsecase) ResendVerification(
 	ctx context.Context,
 	req *domain.ResendVerificationReq,
@@ -212,6 +289,14 @@ func (u *WargaUsecase) ResendVerification(
 
 	if email == "" {
 		return nil, ErrInvalidInput
+	}
+
+	pending, err := u.repo.GetPendingByEmail(ctx, email)
+	if err == nil {
+		return u.issueAndSendPending(ctx, pending, "Kode verifikasi baru sudah dikirim ke email kamu.")
+	}
+	if !errors.Is(err, repository.ErrNotFound) {
+		return nil, err
 	}
 
 	warga, err := u.repo.GetByEmail(ctx, email)
@@ -245,13 +330,22 @@ func (u *WargaUsecase) Login(
 	warga, err := u.repo.GetByEmail(ctx, normalizeEmail(req.Email))
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
+			// Kalau masih ada di pending, arahkan pengguna menyelesaikan OTP.
+			pending, pendingErr := u.repo.GetPendingByEmail(ctx, normalizeEmail(req.Email))
+			if pendingErr == nil && pending != nil {
+				return nil, ErrEmailNotVerified
+			}
+			if pendingErr != nil && !errors.Is(pendingErr, repository.ErrNotFound) {
+				return nil, pendingErr
+			}
+
 			return nil, ErrUserNotFound
 		}
 
 		return nil, err
 	}
 
-	if warga.AuthProvider == "google" {
+	if warga.AuthProvider == "google" && !warga.PasswordSet {
 		return nil, ErrGoogleAccount
 	}
 
@@ -286,7 +380,6 @@ func (u *WargaUsecase) RegisterWithGoogle(
 		return nil, ErrInvalidInput
 	}
 
-	// Validasi konfigurasi Google.
 	clientIDs := googleClientIDs()
 	if len(clientIDs) == 0 {
 		return nil, ErrGoogleNotConfigured
@@ -335,7 +428,7 @@ func (u *WargaUsecase) RegisterWithGoogle(
 		return nil, err
 	}
 
-	// Pastikan email belum digunakan.
+	// Pastikan email belum digunakan akun yang sudah aktif.
 	existingEmail, err := u.repo.GetByEmail(ctx, email)
 
 	if err == nil && existingEmail != nil {
@@ -346,7 +439,7 @@ func (u *WargaUsecase) RegisterWithGoogle(
 		return nil, err
 	}
 
-	// Hash password PETENG menggunakan bcrypt.
+	// Hash password PETENG yang diisi saat Sign Up Google.
 	hashedPassword, err := bcrypt.GenerateFromPassword(
 		[]byte(password),
 		bcrypt.DefaultCost,
@@ -355,26 +448,42 @@ func (u *WargaUsecase) RegisterWithGoogle(
 		return nil, err
 	}
 
-	// Buat akun baru.
-	warga := &domain.Warga{
+	// Simpan pendaftaran di warga_pending; akun baru masuk warga setelah OTP.
+	pending := &domain.PendingWarga{
 		Nama:          name,
 		Email:         email,
 		PasswordEmail: string(hashedPassword),
 		NomorTelepon:  "",
-		EmailVerified: false,
 		GoogleID:      &googleID,
-		AuthProvider:  "local",
+		AuthProvider:  "google",
+		PasswordSet:   true,
 	}
 
-	if err := u.repo.CreateWarga(ctx, warga); err != nil {
+	existingPending, err := u.repo.GetPendingByEmail(ctx, email)
+	if err == nil {
+		existingPending.Nama = name
+		existingPending.PasswordEmail = string(hashedPassword)
+		existingPending.NomorTelepon = ""
+		existingPending.GoogleID = &googleID
+		existingPending.AuthProvider = "google"
+		existingPending.PasswordSet = true
+		pending = existingPending
+
+		if err := u.repo.UpdatePendingWarga(ctx, pending); err != nil {
+			return nil, err
+		}
+	} else if errors.Is(err, repository.ErrNotFound) {
+		if err := u.repo.CreatePendingWarga(ctx, pending); err != nil {
+			return nil, err
+		}
+	} else {
 		return nil, err
 	}
 
-	// Kirim OTP ke email Google.
-	return u.issueAndSend(
+	return u.issueAndSendPending(
 		ctx,
-		warga,
-		"Akun berhasil dibuat. Kode verifikasi sudah dikirim ke email kamu.",
+		pending,
+		"Kode verifikasi sudah dikirim ke email Google kamu. Selesaikan verifikasi OTP untuk mengaktifkan akun.",
 	)
 }
 
@@ -400,12 +509,10 @@ func (u *WargaUsecase) LoginWithGoogle(
 		return nil, ErrGoogleEmailUnverified
 	}
 
-	name := strings.TrimSpace(claimString(payload.Claims, "name"))
-	if name == "" {
-		name = strings.Split(email, "@")[0]
+	googleID := strings.TrimSpace(payload.Subject)
+	if googleID == "" {
+		return nil, ErrInvalidGoogleToken
 	}
-
-	googleID := payload.Subject
 
 	warga, err := u.repo.GetByGoogleID(ctx, googleID)
 
@@ -416,53 +523,43 @@ func (u *WargaUsecase) LoginWithGoogle(
 	if warga == nil {
 		warga, err = u.repo.GetByEmail(ctx, email)
 
-		if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				// Kalau masih ada di pending, pengguna harus menyelesaikan OTP.
+				pending, pendingErr := u.repo.GetPendingByEmail(ctx, email)
+				if pendingErr == nil && pending != nil {
+					return nil, ErrEmailNotVerified
+				}
+				if pendingErr != nil && !errors.Is(pendingErr, repository.ErrNotFound) {
+					return nil, pendingErr
+				}
+
+				// Login tidak boleh membuat akun baru; pengguna harus Sign Up dulu.
+				return nil, ErrUserNotFound
+			}
+
 			return nil, err
 		}
 
-		if warga != nil {
-			// Akun lokal dengan email sama: tautkan ke Google.
-			if err := u.repo.UpdateGoogleID(ctx, warga.IDWarga, googleID); err != nil {
-				return nil, err
-			}
-
-			if !warga.EmailVerified {
-				if err := u.repo.MarkEmailVerified(ctx, email); err != nil {
-					return nil, err
-				}
-
-				warga.EmailVerified = true
-			}
-
-			warga.GoogleID = &googleID
-		} else {
-			randomPassword, err := randomHex(32)
-			if err != nil {
-				return nil, err
-			}
-
-			hashedPassword, err := bcrypt.GenerateFromPassword(
-				[]byte(randomPassword),
-				bcrypt.DefaultCost,
-			)
-			if err != nil {
-				return nil, err
-			}
-
-			warga = &domain.Warga{
-				Nama:          name,
-				Email:         email,
-				PasswordEmail: string(hashedPassword),
-				NomorTelepon:  "",
-				EmailVerified: true,
-				GoogleID:      &googleID,
-				AuthProvider:  "google",
-			}
-
-			if err := u.repo.CreateWarga(ctx, warga); err != nil {
-				return nil, err
-			}
+		// Akun lokal dengan email sama: tautkan ke Google.
+		if err := u.repo.UpdateGoogleID(ctx, warga.IDWarga, googleID); err != nil {
+			return nil, err
 		}
+
+		if !warga.EmailVerified {
+			if err := u.repo.MarkEmailVerified(ctx, email); err != nil {
+				return nil, err
+			}
+
+			warga.EmailVerified = true
+		}
+
+		warga.GoogleID = &googleID
+	}
+
+	// Akun Google yang baru daftar wajib memverifikasi OTP email terlebih dulu.
+	if !warga.EmailVerified {
+		return nil, ErrEmailNotVerified
 	}
 
 	token, err := u.jwt.GenerateToken(warga.IDWarga, warga.Email, "warga")
@@ -473,6 +570,108 @@ func (u *WargaUsecase) LoginWithGoogle(
 	warga.PasswordEmail = ""
 
 	return &LoginResult{Token: token, User: warga}, nil
+}
+
+// SetPassword membuat atau mengubah kata sandi PETENG milik warga yang sedang
+// login. Akun Google yang belum punya kata sandi (password_set = false) boleh
+// langsung mengaturnya tanpa password lama.
+func (u *WargaUsecase) SetPassword(
+	ctx context.Context,
+	idWarga int,
+	oldPassword string,
+	newPassword string,
+) (*domain.Warga, error) {
+	if idWarga <= 0 || len(newPassword) < 8 {
+		return nil, ErrInvalidInput
+	}
+
+	warga, err := u.repo.GetByID(ctx, idWarga)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrUserNotFound
+		}
+
+		return nil, err
+	}
+
+	if warga.PasswordSet {
+		if err := bcrypt.CompareHashAndPassword(
+			[]byte(warga.PasswordEmail),
+			[]byte(oldPassword),
+		); err != nil {
+			return nil, ErrInvalidOldPassword
+		}
+	}
+
+	hashedPassword, err := bcrypt.GenerateFromPassword(
+		[]byte(newPassword),
+		bcrypt.DefaultCost,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := u.repo.UpdatePassword(ctx, idWarga, string(hashedPassword)); err != nil {
+		return nil, err
+	}
+
+	warga.PasswordSet = true
+	warga.PasswordEmail = ""
+
+	return warga, nil
+}
+
+func (u *WargaUsecase) issueAndSendPending(
+	ctx context.Context,
+	pending *domain.PendingWarga,
+	message string,
+) (*RegisterResult, error) {
+	code, err := generateCode()
+	if err != nil {
+		return nil, err
+	}
+
+	expiresAt := time.Now().Add(verificationTTL)
+	tokenHash := u.hashCode(pending.Email, code)
+
+	if err := u.repo.SetPendingVerification(
+		ctx,
+		pending.Email,
+		tokenHash,
+		expiresAt,
+	); err != nil {
+		return nil, err
+	}
+
+	pending.VerificationToken = tokenHash
+	pending.VerificationExpiresAt = &expiresAt
+	pending.VerificationAttempts = 0
+
+	result := &RegisterResult{
+		Message:   message,
+		Email:     pending.Email,
+		EmailSent: false,
+	}
+
+	if u.mailer != nil && u.mailer.Enabled() {
+		if err := u.mailer.SendVerification(pending.Email, pending.Nama, code); err != nil {
+			log.Printf("gagal mengirim email verifikasi ke %s: %v", pending.Email, err)
+			result.Message = "Pendaftaran tersimpan, tetapi email verifikasi gagal dikirim. Coba kirim ulang."
+		} else {
+			result.EmailSent = true
+		}
+	} else if debugCodeAllowed() {
+		// Mode dev: SMTP belum diisi, kode dicetak di log dan response.
+		log.Printf("[DEV] Kode verifikasi untuk %s: %s", pending.Email, code)
+		result.DebugCode = code
+	} else {
+		log.Printf(
+			"PERINGATAN: SMTP belum dikonfigurasi, email verifikasi untuk %s tidak terkirim",
+			pending.Email,
+		)
+	}
+
+	return result, nil
 }
 
 func (u *WargaUsecase) issueAndSend(

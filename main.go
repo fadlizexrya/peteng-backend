@@ -62,6 +62,8 @@ func main() {
 		log.Println("Peringatan: RECAPTCHA_SECRET_KEY belum dikonfigurasi, verifikasi reCAPTCHA akan ditolak.")
 	}
 	captchaHandler := deliveryHttp.NewCaptchaHandlerWithRecaptcha(captchaManager, recaptchaVerifier)
+	webRecaptchaVerifier := auth.NewWebRecaptchaVerifierFromEnv()
+	webCaptchaHandler := deliveryHttp.NewCaptchaHandlerWithRecaptcha(captchaManager, webRecaptchaVerifier)
 
 	// SETUP WARGA
 	wargaRepo := repository.NewWargaRepository(db)
@@ -124,6 +126,12 @@ func main() {
 
 	// SETUP VALIDASI AI
 	validasiAIRepo := repository.NewValidasiAIRepository(db)
+	if err := validasiAIRepo.EnsureSchema(context.Background()); err != nil {
+		log.Printf(
+			"Peringatan: gagal menyiapkan indeks validasi AI: %v",
+			err,
+		)
+	}
 	aiClient := usecase.NewHTTPAIServiceClient(os.Getenv("AI_SERVICE_URL"))
 	validasiAIUsecase := usecase.NewValidasiAIUsecase(validasiAIRepo, aiClient)
 	validasiAIUsecase.SetNotifier(notifikasiUsecase)
@@ -257,6 +265,11 @@ func main() {
 		captchaHandler.Verify,
 	)
 
+	r.Post(
+		"/api/captcha/web/verify",
+		webCaptchaHandler.Verify,
+	)
+
 	r.Get(
 		"/api/captcha/status",
 		captchaHandler.Status,
@@ -292,6 +305,12 @@ func main() {
 	// Login dengan akun Google (id token dari aplikasi).
 	r.Post(
 		"/api/warga/google",
+		wargaHandler.LoginWithGoogle,
+	)
+
+	// Daftar akun baru dengan akun Google (langsung terverifikasi, tanpa OTP).
+	r.Post(
+		"/api/warga/google/register",
 		wargaHandler.RegisterWithGoogle,
 	)
 
@@ -363,6 +382,12 @@ func main() {
 		r.Get(
 			"/laporan/{id_laporan}",
 			laporanHandler.GetDetail,
+		)
+
+		// Endpoint ubah/set kata sandi PETENG.
+		r.Post(
+			"/set-password",
+			wargaHandler.SetPassword,
 		)
 
 		// Endpoint token notifikasi push perangkat
@@ -467,6 +492,16 @@ func main() {
 			)
 
 			r.Get(
+				"/laporan/{id_laporan}/foto",
+				laporanHandler.GetFotoLaporan,
+			)
+
+			r.Get(
+				"/laporan/{id_laporan}/foto-bukti",
+				laporanHandler.GetFotoBuktiLaporan,
+			)
+
+			r.Get(
 				"/warga/{id_warga}",
 				wargaHandler.GetPelaporDishub,
 			)
@@ -507,6 +542,11 @@ func main() {
 			r.Post(
 				"/artikel",
 				artikelHandler.Create,
+			)
+
+			r.Put(
+				"/artikel/{id_artikel}",
+				artikelHandler.Update,
 			)
 
 			r.Delete(

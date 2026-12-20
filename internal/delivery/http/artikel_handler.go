@@ -34,18 +34,9 @@ func (h *ArtikelHandler) GetAll(w http.ResponseWriter, r *http.Request) {
 
 	// Lengkapi URL foto dengan host permintaan agar bisa langsung dipakai
 	// aplikasi mobile maupun dashboard.
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	base := scheme + "://" + r.Host
+	base := requestBaseURL(r)
 	for i := range items {
-		if items[i].GambarSebelum != "" {
-			items[i].GambarSebelum = base + items[i].GambarSebelum
-		}
-		if items[i].Gambar != "" {
-			items[i].Gambar = base + items[i].Gambar
-		}
+		lengkapiURLFotoArtikel(base, &items[i])
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -135,6 +126,69 @@ func (h *ArtikelHandler) Create(w http.ResponseWriter, r *http.Request) {
 		"message": "Informasi jalan berhasil diterbitkan",
 		"data":    item,
 	})
+}
+
+// PUT /api/dinas/artikel/{id_artikel}
+func (h *ArtikelHandler) Update(w http.ResponseWriter, r *http.Request) {
+	if _, ok := r.Context().Value(middleware.UserIDKey).(int); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "ID Dishub tidak ditemukan dari token")
+		return
+	}
+
+	idArtikel := chi.URLParam(r, "id_artikel")
+
+	var req domain.ArtikelReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Format request tidak valid")
+		return
+	}
+
+	item, err := h.usecase.PerbaruiArtikel(r.Context(), idArtikel, &req)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSONError(w, http.StatusNotFound, "Informasi jalan tidak ditemukan")
+			return
+		}
+		message := err.Error()
+		switch {
+		case strings.Contains(message, "wajib diisi"),
+			strings.Contains(message, "minimal"),
+			strings.Contains(message, "maksimal"),
+			strings.Contains(message, "tidak valid"),
+			strings.Contains(message, "harus diawali"):
+			writeJSONError(w, http.StatusBadRequest, message)
+		default:
+			log.Printf("gagal memperbarui artikel %s: %v", idArtikel, err)
+			writeJSONError(w, http.StatusInternalServerError, "Gagal memperbarui informasi jalan")
+		}
+		return
+	}
+
+	lengkapiURLFotoArtikel(requestBaseURL(r), item)
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "sukses",
+		"message": "Informasi jalan berhasil diperbarui",
+		"data":    item,
+	})
+}
+
+func requestBaseURL(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+func lengkapiURLFotoArtikel(base string, item *domain.Artikel) {
+	if item.GambarSebelum != "" {
+		item.GambarSebelum = base + item.GambarSebelum
+	}
+	if item.Gambar != "" {
+		item.Gambar = base + item.Gambar
+	}
 }
 
 // DELETE /api/dinas/artikel/{id_artikel}

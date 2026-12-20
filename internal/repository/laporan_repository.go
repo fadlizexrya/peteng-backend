@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"peteng-backend/internal/domain"
@@ -66,6 +67,12 @@ func (r *LaporanRepository) EnsureSchema(ctx context.Context) error {
 		 FROM numbered
 		 WHERE laporan.id_laporan = numbered.id_laporan`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_laporan_nomor_laporan_unique ON laporan(nomor_laporan) WHERE nomor_laporan IS NOT NULL AND nomor_laporan <> ''`,
+		// Indeks untuk urutan daftar Dishub, daftar warga, filter, dan progres.
+		`CREATE INDEX IF NOT EXISTS idx_laporan_tanggal_id ON laporan(tanggal_laporan DESC, id_laporan DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_laporan_warga_tanggal ON laporan(id_warga, tanggal_laporan DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_laporan_status_tanggal ON laporan(status, tanggal_laporan DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_laporan_kategori_tanggal ON laporan(kategori, tanggal_laporan DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_progres_laporan_laporan_tanggal ON progres_laporan(id_laporan, tanggal_progres ASC)`,
 		// Selaraskan sequence dengan nomor terbesar yang sudah dipakai agar
 		// laporan baru tidak bertabrakan dengan data hasil migrasi.
 		`DO $$
@@ -242,7 +249,6 @@ func (r *LaporanRepository) GetByWargaID(
 			return nil, err
 		}
 
-		laporan.FotoBuktiURL = laporan.FotoBukti
 		laporan.SudahDipublikasikan = laporan.IDArtikel != ""
 		laporans = append(laporans, laporan)
 	}
@@ -293,7 +299,6 @@ func (r *LaporanRepository) GetByID(
 	if err != nil {
 		return nil, err
 	}
-	laporan.FotoBuktiURL = laporan.FotoBukti
 	laporan.SudahDipublikasikan = laporan.IDArtikel != ""
 	return &laporan, nil
 }
@@ -364,7 +369,6 @@ func (r *LaporanRepository) GetByIDAndWargaID(
 		return nil, err
 	}
 
-	laporan.FotoBuktiURL = laporan.FotoBukti
 	laporan.SudahDipublikasikan = laporan.IDArtikel != ""
 	return &laporan, nil
 }
@@ -434,7 +438,6 @@ func (r *LaporanRepository) GetAll(ctx context.Context) ([]domain.Laporan, error
 			return nil, err
 		}
 
-		laporan.FotoBuktiURL = laporan.FotoBukti
 		laporan.SudahDipublikasikan = laporan.IDArtikel != ""
 		laporans = append(laporans, laporan)
 	}
@@ -444,6 +447,227 @@ func (r *LaporanRepository) GetAll(ctx context.Context) ([]domain.Laporan, error
 	}
 
 	return laporans, nil
+}
+
+const laporanRingkasSelect = `
+	SELECT
+		l.id_laporan::text,
+		COALESCE(l.nomor_laporan, ''),
+		l.id_warga,
+		l.latitude,
+		l.longitude,
+		l.keterangan_lokasi,
+		l.kategori,
+		l.tingkat_kegelapan,
+		l.deskripsi,
+		l.status,
+		COALESCE(l.status_penanganan, ''),
+		COALESCE(l.kondisi_penerangan, ''),
+		COALESCE(l.catatan_penanganan, ''),
+		l.tanggal_penanganan,
+		l.tanggal_laporan,
+		l.updated_at,
+		COALESCE(a.id_artikel, ''),
+		(l.foto IS NOT NULL AND l.foto <> ''),
+		(l.foto_bukti IS NOT NULL AND l.foto_bukti <> ''),
+		COALESCE(w.id_warga, 0),
+		COALESCE(w.nama, '')
+	FROM laporan l
+	LEFT JOIN artikel a ON a.id_laporan = l.id_laporan::text
+	LEFT JOIN warga w ON w.id_warga = l.id_warga
+`
+
+// buildLaporanRingkasWhere menyusun klausa WHERE untuk filter daftar laporan.
+// Nilai pengguna selalu dikirim sebagai parameter, bukan interpolasi string.
+func buildLaporanRingkasWhere(params domain.LaporanListParams) (string, []any) {
+	clauses := make([]string, 0, 3)
+	args := make([]any, 0, 4)
+
+	kategori := strings.TrimSpace(params.Kategori)
+	if kategori != "" && !strings.EqualFold(kategori, "semua") {
+		args = append(args, kategori)
+		clauses = append(clauses, fmt.Sprintf("l.kategori = $%d", len(args)))
+	}
+
+	status := strings.TrimSpace(params.Status)
+	if status != "" && !strings.EqualFold(status, "semua") {
+		if strings.EqualFold(status, "ai") || strings.EqualFold(status, "menunggu_ai") {
+			clauses = append(clauses, "l.status IN ('diajukan', 'diproses_ai')")
+		} else {
+			args = append(args, status)
+			clauses = append(clauses, fmt.Sprintf("l.status = $%d", len(args)))
+		}
+	}
+
+	search := strings.TrimSpace(params.Search)
+	if search != "" {
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(search)
+		args = append(args, "%"+escaped+"%")
+		placeholder := fmt.Sprintf("$%d", len(args))
+		clauses = append(clauses, fmt.Sprintf(
+			"(COALESCE(l.nomor_laporan, '') ILIKE %[1]s ESCAPE '\\' OR l.id_laporan::text ILIKE %[1]s ESCAPE '\\' OR COALESCE(l.keterangan_lokasi, '') ILIKE %[1]s ESCAPE '\\' OR COALESCE(l.deskripsi, '') ILIKE %[1]s ESCAPE '\\')",
+			placeholder,
+		))
+	}
+
+	if len(clauses) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(clauses, " AND "), args
+}
+
+func scanLaporanRingkas(rows interface {
+	Next() bool
+	Scan(dest ...any) error
+}) ([]domain.LaporanRingkas, error) {
+	items := make([]domain.LaporanRingkas, 0)
+	for rows.Next() {
+		var item domain.LaporanRingkas
+		var adaFoto, adaFotoBukti bool
+		var pelaporID int
+		var pelaporNama string
+		if err := rows.Scan(
+			&item.IDLaporan,
+			&item.NomorLaporan,
+			&item.IDWarga,
+			&item.Latitude,
+			&item.Longitude,
+			&item.KeteranganLokasi,
+			&item.Kategori,
+			&item.TingkatKegelapan,
+			&item.Deskripsi,
+			&item.Status,
+			&item.StatusPenanganan,
+			&item.KondisiPenerangan,
+			&item.CatatanPenanganan,
+			&item.TanggalPenanganan,
+			&item.TanggalLaporan,
+			&item.UpdatedAt,
+			&item.IDArtikel,
+			&adaFoto,
+			&adaFotoBukti,
+			&pelaporID,
+			&pelaporNama,
+		); err != nil {
+			return nil, err
+		}
+		item.SudahDipublikasikan = item.IDArtikel != ""
+		item.AdaFoto = adaFoto
+		item.AdaFotoBukti = adaFotoBukti
+		if adaFoto {
+			item.FotoURL = "/api/dinas/laporan/" + item.IDLaporan + "/foto"
+		}
+		if adaFotoBukti {
+			item.FotoBuktiURL = "/api/dinas/laporan/" + item.IDLaporan + "/foto-bukti"
+		}
+		if pelaporID > 0 {
+			item.Pelapor = &domain.PelaporRingkas{
+				IDWarga: pelaporID,
+				Nama:    pelaporNama,
+			}
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+// ListRingkas mengambil daftar laporan tanpa kolom foto Base64, sekaligus
+// memuat pelapor dan artikel. Filter/pagination bersifat opsional.
+func (r *LaporanRepository) ListRingkas(
+	ctx context.Context,
+	params domain.LaporanListParams,
+) ([]domain.LaporanRingkas, error) {
+	where, args := buildLaporanRingkasWhere(params)
+
+	order := "DESC"
+	if strings.EqualFold(strings.TrimSpace(params.Order), "oldest") {
+		order = "ASC"
+	}
+
+	query := laporanRingkasSelect + where + " ORDER BY l.tanggal_laporan " + order + ", l.id_laporan " + order
+
+	if params.Limit > 0 {
+		page := params.Page
+		if page < 1 {
+			page = 1
+		}
+		offset := (page - 1) * params.Limit
+		args = append(args, params.Limit)
+		limitPlaceholder := fmt.Sprintf("$%d", len(args))
+		args = append(args, offset)
+		offsetPlaceholder := fmt.Sprintf("$%d", len(args))
+		query += " LIMIT " + limitPlaceholder + " OFFSET " + offsetPlaceholder
+	}
+
+	rows, err := r.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items, err := scanLaporanRingkas(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// CountRingkas menghitung total laporan yang cocok dengan filter (tanpa pagination).
+func (r *LaporanRepository) CountRingkas(
+	ctx context.Context,
+	params domain.LaporanListParams,
+) (int, error) {
+	where, args := buildLaporanRingkasWhere(params)
+	var total int
+	err := r.db.QueryRow(
+		ctx,
+		"SELECT count(*) FROM laporan l"+where,
+		args...,
+	).Scan(&total)
+	return total, err
+}
+
+// GetLaporanStats menghitung statistik seluruh laporan secara agregat.
+func (r *LaporanRepository) GetLaporanStats(ctx context.Context) (domain.LaporanStats, error) {
+	var stats domain.LaporanStats
+	err := r.db.QueryRow(ctx, `
+		SELECT
+			count(*),
+			count(*) FILTER (WHERE status IN ('diajukan', 'diproses_ai')),
+			count(*) FILTER (WHERE status = 'diproses'),
+			count(*) FILTER (WHERE status = 'selesai'),
+			count(*) FILTER (WHERE status = 'ditolak')
+		FROM laporan
+	`).Scan(
+		&stats.Total,
+		&stats.MenungguValidasi,
+		&stats.DalamPenanganan,
+		&stats.SelesaiDitangani,
+		&stats.TidakValid,
+	)
+	return stats, err
+}
+
+// GetFotoLaporan mengambil satu kolom foto laporan berdasarkan jenisnya.
+func (r *LaporanRepository) GetFotoLaporan(
+	ctx context.Context,
+	idLaporan string,
+	jenis string,
+) (string, error) {
+	column := "foto"
+	if jenis == "bukti" {
+		column = "foto_bukti"
+	}
+	var value string
+	err := r.db.QueryRow(
+		ctx,
+		"SELECT COALESCE("+column+", '') FROM laporan WHERE id_laporan = $1",
+		idLaporan,
+	).Scan(&value)
+	return value, err
 }
 
 func (r *LaporanRepository) UpdateStatusWithProgress(
