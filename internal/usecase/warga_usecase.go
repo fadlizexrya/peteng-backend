@@ -357,13 +357,14 @@ func (u *WargaUsecase) RegisterWithGoogle(
 		return nil, err
 	}
 
-	// Buat akun Google yang langsung terverifikasi (tanpa OTP).
+	// Buat akun Google yang belum terverifikasi. Pengguna tetap harus
+	// memasukkan kata sandi PETENG lalu memverifikasi OTP yang dikirim ke email.
 	warga := &domain.Warga{
 		Nama:          name,
 		Email:         email,
 		PasswordEmail: string(hashedPassword),
 		NomorTelepon:  "",
-		EmailVerified: true,
+		EmailVerified: false,
 		GoogleID:      &googleID,
 		AuthProvider:  "google",
 		PasswordSet:   false,
@@ -442,6 +443,11 @@ func (u *WargaUsecase) LoginWithGoogle(
 		}
 
 		warga.GoogleID = &googleID
+	}
+
+	// Akun Google yang baru daftar wajib memverifikasi OTP email terlebih dulu.
+	if !warga.EmailVerified {
+		return nil, ErrEmailNotVerified
 	}
 
 	token, err := u.jwt.GenerateToken(warga.IDWarga, warga.Email, "warga")

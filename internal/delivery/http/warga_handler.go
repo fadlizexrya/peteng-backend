@@ -207,6 +207,8 @@ func (h *WargaHandler) LoginWithGoogle(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnauthorized, "token_google_tidak_valid", "Token Google tidak valid. Coba pilih akun Google kembali.")
 		case errors.Is(err, usecase.ErrGoogleEmailUnverified):
 			writeError(w, http.StatusBadRequest, "email_google_belum_verifikasi", err.Error())
+		case errors.Is(err, usecase.ErrEmailNotVerified):
+			writeError(w, http.StatusForbidden, "email_belum_diverifikasi", err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, "server_error", "Login Google gagal. Coba lagi.")
 		}
@@ -221,7 +223,7 @@ func (h *WargaHandler) LoginWithGoogle(w http.ResponseWriter, r *http.Request) {
 }
 
 // RegisterWithGoogle menangani pendaftaran akun baru lewat akun Google.
-// Akun langsung terverifikasi tanpa OTP dan tanpa kata sandi PETENG.
+// Akun belum terverifikasi sampai pengguna menyelesaikan OTP email.
 func (h *WargaHandler) RegisterWithGoogle(w http.ResponseWriter, r *http.Request) {
 	var req domain.GoogleAuthReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
