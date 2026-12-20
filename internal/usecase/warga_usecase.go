@@ -32,9 +32,10 @@ var (
 	ErrInvalidInput          = errors.New("data pendaftaran tidak valid")
 	ErrEmailRegistered       = errors.New("email sudah terdaftar")
 	ErrEmailNotVerified      = errors.New("email belum diverifikasi. Cek kotak masuk email kamu")
-	ErrUserNotFound          = errors.New("email tidak ditemukan")
-	ErrWrongPassword         = errors.New("password salah")
-	ErrGoogleAccount         = errors.New("akun ini terdaftar dengan Google. Silakan masuk dengan Google")
+	ErrUserNotFound          = errors.New("Akun belum terdaftar. Silakan Sign Up terlebih dahulu.")
+	ErrWrongPassword         = errors.New("Password salah")
+	ErrInvalidOldPassword    = errors.New("Kata sandi saat ini tidak sesuai.")
+	ErrGoogleAccount         = errors.New("Akun ini terdaftar dengan Google. Silakan masuk dengan Google, lalu atur kata sandi PETENG di Profil.")
 	ErrInvalidCode           = errors.New("kode verifikasi salah")
 	ErrCodeExpired           = errors.New("kode verifikasi sudah kedaluwarsa. Minta kode baru")
 	ErrTooManyAttempts       = errors.New("terlalu banyak percobaan. Minta kode verifikasi baru")
@@ -132,6 +133,7 @@ func (u *WargaUsecase) Register(
 		NomorTelepon:  telepon,
 		EmailVerified: false,
 		AuthProvider:  "local",
+		PasswordSet:   true,
 	}
 
 	if err := u.repo.CreateWarga(ctx, warga); err != nil {
@@ -251,7 +253,7 @@ func (u *WargaUsecase) Login(
 		return nil, err
 	}
 
-	if warga.AuthProvider == "google" {
+	if warga.AuthProvider == "google" && !warga.PasswordSet {
 		return nil, ErrGoogleAccount
 	}
 
@@ -279,14 +281,7 @@ func (u *WargaUsecase) Login(
 func (u *WargaUsecase) RegisterWithGoogle(
 	ctx context.Context,
 	idToken string,
-	password string,
-) (*RegisterResult, error) {
-	// Validasi password PETENG.
-	if len(password) < 8 {
-		return nil, ErrInvalidInput
-	}
-
-	// Validasi konfigurasi Google.
+) (*LoginResult, error) {
 	clientIDs := googleClientIDs()
 	if len(clientIDs) == 0 {
 		return nil, ErrGoogleNotConfigured
@@ -346,36 +341,46 @@ func (u *WargaUsecase) RegisterWithGoogle(
 		return nil, err
 	}
 
-	// Hash password PETENG menggunakan bcrypt.
+	// Password acak agar kolom password_email tetap terisi. Pengguna tidak
+	// mengetahui password ini; ia bisa membuat kata sandi PETENG lewat Profil
+	// bila ingin login manual dengan email + kata sandi.
+	randomPassword, err := randomHex(32)
+	if err != nil {
+		return nil, err
+	}
+
 	hashedPassword, err := bcrypt.GenerateFromPassword(
-		[]byte(password),
+		[]byte(randomPassword),
 		bcrypt.DefaultCost,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	// Buat akun baru.
+	// Buat akun Google yang langsung terverifikasi (tanpa OTP).
 	warga := &domain.Warga{
 		Nama:          name,
 		Email:         email,
 		PasswordEmail: string(hashedPassword),
 		NomorTelepon:  "",
-		EmailVerified: false,
+		EmailVerified: true,
 		GoogleID:      &googleID,
-		AuthProvider:  "local",
+		AuthProvider:  "google",
+		PasswordSet:   false,
 	}
 
 	if err := u.repo.CreateWarga(ctx, warga); err != nil {
 		return nil, err
 	}
 
-	// Kirim OTP ke email Google.
-	return u.issueAndSend(
-		ctx,
-		warga,
-		"Akun berhasil dibuat. Kode verifikasi sudah dikirim ke email kamu.",
-	)
+	token, err := u.jwt.GenerateToken(warga.IDWarga, warga.Email, "warga")
+	if err != nil {
+		return nil, errors.New("gagal membuat token")
+	}
+
+	warga.PasswordEmail = ""
+
+	return &LoginResult{Token: token, User: warga}, nil
 }
 
 func (u *WargaUsecase) LoginWithGoogle(
@@ -400,12 +405,10 @@ func (u *WargaUsecase) LoginWithGoogle(
 		return nil, ErrGoogleEmailUnverified
 	}
 
-	name := strings.TrimSpace(claimString(payload.Claims, "name"))
-	if name == "" {
-		name = strings.Split(email, "@")[0]
+	googleID := strings.TrimSpace(payload.Subject)
+	if googleID == "" {
+		return nil, ErrInvalidGoogleToken
 	}
-
-	googleID := payload.Subject
 
 	warga, err := u.repo.GetByGoogleID(ctx, googleID)
 
@@ -416,53 +419,29 @@ func (u *WargaUsecase) LoginWithGoogle(
 	if warga == nil {
 		warga, err = u.repo.GetByEmail(ctx, email)
 
-		if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				// Login tidak boleh membuat akun baru; pengguna harus Sign Up dulu.
+				return nil, ErrUserNotFound
+			}
+
 			return nil, err
 		}
 
-		if warga != nil {
-			// Akun lokal dengan email sama: tautkan ke Google.
-			if err := u.repo.UpdateGoogleID(ctx, warga.IDWarga, googleID); err != nil {
-				return nil, err
-			}
-
-			if !warga.EmailVerified {
-				if err := u.repo.MarkEmailVerified(ctx, email); err != nil {
-					return nil, err
-				}
-
-				warga.EmailVerified = true
-			}
-
-			warga.GoogleID = &googleID
-		} else {
-			randomPassword, err := randomHex(32)
-			if err != nil {
-				return nil, err
-			}
-
-			hashedPassword, err := bcrypt.GenerateFromPassword(
-				[]byte(randomPassword),
-				bcrypt.DefaultCost,
-			)
-			if err != nil {
-				return nil, err
-			}
-
-			warga = &domain.Warga{
-				Nama:          name,
-				Email:         email,
-				PasswordEmail: string(hashedPassword),
-				NomorTelepon:  "",
-				EmailVerified: true,
-				GoogleID:      &googleID,
-				AuthProvider:  "google",
-			}
-
-			if err := u.repo.CreateWarga(ctx, warga); err != nil {
-				return nil, err
-			}
+		// Akun lokal dengan email sama: tautkan ke Google.
+		if err := u.repo.UpdateGoogleID(ctx, warga.IDWarga, googleID); err != nil {
+			return nil, err
 		}
+
+		if !warga.EmailVerified {
+			if err := u.repo.MarkEmailVerified(ctx, email); err != nil {
+				return nil, err
+			}
+
+			warga.EmailVerified = true
+		}
+
+		warga.GoogleID = &googleID
 	}
 
 	token, err := u.jwt.GenerateToken(warga.IDWarga, warga.Email, "warga")
@@ -473,6 +452,55 @@ func (u *WargaUsecase) LoginWithGoogle(
 	warga.PasswordEmail = ""
 
 	return &LoginResult{Token: token, User: warga}, nil
+}
+
+// SetPassword membuat atau mengubah kata sandi PETENG milik warga yang sedang
+// login. Akun Google yang belum punya kata sandi (password_set = false) boleh
+// langsung mengaturnya tanpa password lama.
+func (u *WargaUsecase) SetPassword(
+	ctx context.Context,
+	idWarga int,
+	oldPassword string,
+	newPassword string,
+) (*domain.Warga, error) {
+	if idWarga <= 0 || len(newPassword) < 8 {
+		return nil, ErrInvalidInput
+	}
+
+	warga, err := u.repo.GetByID(ctx, idWarga)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrUserNotFound
+		}
+
+		return nil, err
+	}
+
+	if warga.PasswordSet {
+		if err := bcrypt.CompareHashAndPassword(
+			[]byte(warga.PasswordEmail),
+			[]byte(oldPassword),
+		); err != nil {
+			return nil, ErrInvalidOldPassword
+		}
+	}
+
+	hashedPassword, err := bcrypt.GenerateFromPassword(
+		[]byte(newPassword),
+		bcrypt.DefaultCost,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := u.repo.UpdatePassword(ctx, idWarga, string(hashedPassword)); err != nil {
+		return nil, err
+	}
+
+	warga.PasswordSet = true
+	warga.PasswordEmail = ""
+
+	return warga, nil
 }
 
 func (u *WargaUsecase) issueAndSend(

@@ -305,6 +305,12 @@ func main() {
 	// Login dengan akun Google (id token dari aplikasi).
 	r.Post(
 		"/api/warga/google",
+		wargaHandler.LoginWithGoogle,
+	)
+
+	// Daftar akun baru dengan akun Google (langsung terverifikasi, tanpa OTP).
+	r.Post(
+		"/api/warga/google/register",
 		wargaHandler.RegisterWithGoogle,
 	)
 
@@ -376,6 +382,12 @@ func main() {
 		r.Get(
 			"/laporan/{id_laporan}",
 			laporanHandler.GetDetail,
+		)
+
+		// Endpoint ubah/set kata sandi PETENG.
+		r.Post(
+			"/set-password",
+			wargaHandler.SetPassword,
 		)
 
 		// Endpoint token notifikasi push perangkat

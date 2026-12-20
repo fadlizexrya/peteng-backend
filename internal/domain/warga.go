@@ -11,6 +11,7 @@ type Warga struct {
 	EmailVerified bool      `json:"email_verified"`
 	GoogleID      *string   `json:"google_id,omitempty"`
 	AuthProvider  string    `json:"auth_provider"`
+	PasswordSet   bool      `json:"password_set"`
 	CreatedAt     time.Time `json:"created_at"`
 
 	// Data internal verifikasi email. Tidak pernah dikirim ke Flutter.
@@ -41,6 +42,10 @@ type ResendVerificationReq struct {
 }
 
 type GoogleAuthReq struct {
-	IDToken  string `json:"id_token"`
-	Password string `json:"password"`
+	IDToken string `json:"id_token"`
+}
+
+type SetPasswordReq struct {
+	PasswordLama string `json:"password_lama"`
+	PasswordBaru string `json:"password_baru"`
 }

@@ -13,6 +13,7 @@ import (
 
 	"peteng-backend/internal/auth"
 	"peteng-backend/internal/domain"
+	"peteng-backend/internal/middleware"
 	"peteng-backend/internal/usecase"
 )
 
@@ -167,9 +168,9 @@ func (h *WargaHandler) Login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, usecase.ErrUserNotFound):
-			writeError(w, http.StatusUnauthorized, "email_tidak_ditemukan", "email tidak ditemukan")
+			writeError(w, http.StatusUnauthorized, "akun_belum_terdaftar", err.Error())
 		case errors.Is(err, usecase.ErrWrongPassword):
-			writeError(w, http.StatusUnauthorized, "password_salah", "password salah")
+			writeError(w, http.StatusUnauthorized, "password_salah", err.Error())
 		case errors.Is(err, usecase.ErrGoogleAccount):
 			writeError(w, http.StatusForbidden, "akun_google", err.Error())
 		case errors.Is(err, usecase.ErrEmailNotVerified):
@@ -187,6 +188,40 @@ func (h *WargaHandler) Login(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// LoginWithGoogle menangani login akun Google yang sudah terdaftar.
+func (h *WargaHandler) LoginWithGoogle(w http.ResponseWriter, r *http.Request) {
+	var req domain.GoogleAuthReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "format_salah", "Format request salah")
+		return
+	}
+
+	res, err := h.usecase.LoginWithGoogle(r.Context(), req.IDToken)
+	if err != nil {
+		switch {
+		case errors.Is(err, usecase.ErrUserNotFound):
+			writeError(w, http.StatusNotFound, "akun_belum_terdaftar", "Akun belum terdaftar. Silakan Sign Up terlebih dahulu.")
+		case errors.Is(err, usecase.ErrGoogleNotConfigured):
+			writeError(w, http.StatusServiceUnavailable, "google_belum_dikonfigurasi", err.Error())
+		case errors.Is(err, usecase.ErrInvalidGoogleToken):
+			writeError(w, http.StatusUnauthorized, "token_google_tidak_valid", "Token Google tidak valid. Coba pilih akun Google kembali.")
+		case errors.Is(err, usecase.ErrGoogleEmailUnverified):
+			writeError(w, http.StatusBadRequest, "email_google_belum_verifikasi", err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "server_error", "Login Google gagal. Coba lagi.")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status": "sukses",
+		"token":  res.Token,
+		"user":   res.User,
+	})
+}
+
+// RegisterWithGoogle menangani pendaftaran akun baru lewat akun Google.
+// Akun langsung terverifikasi tanpa OTP dan tanpa kata sandi PETENG.
 func (h *WargaHandler) RegisterWithGoogle(w http.ResponseWriter, r *http.Request) {
 	var req domain.GoogleAuthReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -194,16 +229,9 @@ func (h *WargaHandler) RegisterWithGoogle(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	res, err := h.usecase.RegisterWithGoogle(
-		r.Context(),
-		req.IDToken,
-		req.Password,
-	)
-
+	res, err := h.usecase.RegisterWithGoogle(r.Context(), req.IDToken)
 	if err != nil {
 		switch {
-		case errors.Is(err, usecase.ErrInvalidInput):
-			writeError(w, http.StatusBadRequest, "data_tidak_valid", "Password PETENG minimal 8 karakter.")
 		case errors.Is(err, usecase.ErrGoogleNotConfigured):
 			writeError(w, http.StatusServiceUnavailable, "google_belum_dikonfigurasi", err.Error())
 		case errors.Is(err, usecase.ErrInvalidGoogleToken):
@@ -211,25 +239,55 @@ func (h *WargaHandler) RegisterWithGoogle(w http.ResponseWriter, r *http.Request
 		case errors.Is(err, usecase.ErrGoogleEmailUnverified):
 			writeError(w, http.StatusBadRequest, "email_google_belum_verifikasi", err.Error())
 		case errors.Is(err, usecase.ErrEmailRegistered):
-			writeError(w, http.StatusConflict, "email_terdaftar", err.Error())
+			writeError(w, http.StatusConflict, "email_terdaftar", "Akun sudah terdaftar. Silakan Login.")
 		default:
 			writeError(w, http.StatusInternalServerError, "server_error", "Registrasi Google gagal. Coba lagi.")
 		}
 		return
 	}
 
-	payload := map[string]interface{}{
-		"status":     "sukses",
-		"message":    res.Message,
-		"email":      res.Email,
-		"email_sent": res.EmailSent,
+	writeJSON(w, http.StatusCreated, map[string]interface{}{
+		"status":  "sukses",
+		"message": "Akun berhasil dibuat.",
+		"token":   res.Token,
+		"user":    res.User,
+	})
+}
+
+// SetPassword membuat atau mengubah kata sandi PETENG untuk warga yang login.
+func (h *WargaHandler) SetPassword(w http.ResponseWriter, r *http.Request) {
+	idWarga, ok := r.Context().Value(middleware.UserIDKey).(int)
+	if !ok || idWarga <= 0 {
+		writeError(w, http.StatusUnauthorized, "sesi_tidak_valid", "Sesi login tidak valid. Silakan login kembali.")
+		return
 	}
 
-	if res.DebugCode != "" {
-		payload["debug_code"] = res.DebugCode
+	var req domain.SetPasswordReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "format_salah", "Format request salah")
+		return
 	}
 
-	writeJSON(w, http.StatusCreated, payload)
+	warga, err := h.usecase.SetPassword(r.Context(), idWarga, req.PasswordLama, req.PasswordBaru)
+	if err != nil {
+		switch {
+		case errors.Is(err, usecase.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "data_tidak_valid", "Kata sandi baru minimal 8 karakter.")
+		case errors.Is(err, usecase.ErrInvalidOldPassword):
+			writeError(w, http.StatusBadRequest, "password_lama_salah", err.Error())
+		case errors.Is(err, usecase.ErrUserNotFound):
+			writeError(w, http.StatusNotFound, "warga_tidak_ditemukan", "Akun tidak ditemukan.")
+		default:
+			writeError(w, http.StatusInternalServerError, "server_error", "Gagal memperbarui kata sandi. Coba lagi.")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":  "sukses",
+		"message": "Kata sandi berhasil diperbarui.",
+		"user":    warga,
+	})
 }
 
 // VerifyEmailLink menangani link verifikasi yang diklik dari email.

@@ -33,6 +33,7 @@ func (r *WargaRepository) EnsureAuthSchema(ctx context.Context) error {
 		`ALTER TABLE public.warga ALTER COLUMN email_verified SET DEFAULT false`,
 		`ALTER TABLE public.warga ADD COLUMN IF NOT EXISTS google_id text`,
 		`ALTER TABLE public.warga ADD COLUMN IF NOT EXISTS auth_provider text NOT NULL DEFAULT 'local'`,
+		`ALTER TABLE public.warga ADD COLUMN IF NOT EXISTS password_set boolean NOT NULL DEFAULT true`,
 		`ALTER TABLE public.warga ADD COLUMN IF NOT EXISTS verification_token text`,
 		`ALTER TABLE public.warga ADD COLUMN IF NOT EXISTS verification_expires_at timestamptz`,
 		`ALTER TABLE public.warga ADD COLUMN IF NOT EXISTS verification_attempts integer NOT NULL DEFAULT 0`,
@@ -65,11 +66,12 @@ func (r *WargaRepository) CreateWarga(ctx context.Context, warga *domain.Warga) 
 			email_verified,
 			google_id,
 			auth_provider,
+			password_set,
 			verification_token,
 			verification_expires_at,
 			verification_attempts
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0)
 		RETURNING id_warga, created_at
 	`
 
@@ -83,6 +85,7 @@ func (r *WargaRepository) CreateWarga(ctx context.Context, warga *domain.Warga) 
 		warga.EmailVerified,
 		warga.GoogleID,
 		warga.AuthProvider,
+		warga.PasswordSet,
 		nullableString(warga.VerificationToken),
 		warga.VerificationExpiresAt,
 	).Scan(&warga.IDWarga, &warga.CreatedAt)
@@ -162,6 +165,7 @@ func (r *WargaRepository) GetByEmail(ctx context.Context, email string) (*domain
 			email_verified,
 			google_id,
 			auth_provider,
+			password_set,
 			COALESCE(verification_token, ''),
 			verification_expires_at,
 			COALESCE(verification_attempts, 0),
@@ -172,6 +176,30 @@ func (r *WargaRepository) GetByEmail(ctx context.Context, email string) (*domain
 	`
 
 	return scanWarga(r.db.QueryRow(ctx, query, email))
+}
+
+func (r *WargaRepository) GetByID(ctx context.Context, idWarga int) (*domain.Warga, error) {
+	query := `
+		SELECT
+			id_warga,
+			nama,
+			email,
+			password_email,
+			nomor_telepon,
+			email_verified,
+			google_id,
+			auth_provider,
+			password_set,
+			COALESCE(verification_token, ''),
+			verification_expires_at,
+			COALESCE(verification_attempts, 0),
+			created_at
+		FROM warga
+		WHERE id_warga = $1
+		LIMIT 1
+	`
+
+	return scanWarga(r.db.QueryRow(ctx, query, idWarga))
 }
 
 func (r *WargaRepository) GetByGoogleID(ctx context.Context, googleID string) (*domain.Warga, error) {
@@ -185,6 +213,7 @@ func (r *WargaRepository) GetByGoogleID(ctx context.Context, googleID string) (*
 			email_verified,
 			google_id,
 			auth_provider,
+			password_set,
 			COALESCE(verification_token, ''),
 			verification_expires_at,
 			COALESCE(verification_attempts, 0),
@@ -275,6 +304,17 @@ func (r *WargaRepository) UpdateGoogleID(ctx context.Context, idWarga int, googl
 	return err
 }
 
+func (r *WargaRepository) UpdatePassword(ctx context.Context, idWarga int, passwordHash string) error {
+	_, err := r.db.Exec(
+		ctx,
+		`UPDATE warga SET password_email = $2, password_set = true WHERE id_warga = $1`,
+		idWarga,
+		passwordHash,
+	)
+
+	return err
+}
+
 func scanWarga(row pgx.Row) (*domain.Warga, error) {
 	var warga domain.Warga
 
@@ -287,6 +327,7 @@ func scanWarga(row pgx.Row) (*domain.Warga, error) {
 		&warga.EmailVerified,
 		&warga.GoogleID,
 		&warga.AuthProvider,
+		&warga.PasswordSet,
 		&warga.VerificationToken,
 		&warga.VerificationExpiresAt,
 		&warga.VerificationAttempts,
