@@ -62,6 +62,8 @@ func main() {
 		log.Println("Peringatan: RECAPTCHA_SECRET_KEY belum dikonfigurasi, verifikasi reCAPTCHA akan ditolak.")
 	}
 	captchaHandler := deliveryHttp.NewCaptchaHandlerWithRecaptcha(captchaManager, recaptchaVerifier)
+	webRecaptchaVerifier := auth.NewWebRecaptchaVerifierFromEnv()
+	webCaptchaHandler := deliveryHttp.NewCaptchaHandlerWithRecaptcha(captchaManager, webRecaptchaVerifier)
 
 	// SETUP WARGA
 	wargaRepo := repository.NewWargaRepository(db)
@@ -261,6 +263,11 @@ func main() {
 	r.Post(
 		"/api/captcha/verify",
 		captchaHandler.Verify,
+	)
+
+	r.Post(
+		"/api/captcha/web/verify",
+		webCaptchaHandler.Verify,
 	)
 
 	r.Get(
