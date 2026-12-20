@@ -42,6 +42,15 @@ func (r *ArtikelRepository) EnsureSchema(ctx context.Context) error {
 		// berulang sehingga artikel lama tanpa laporan tetap aman.
 		`CREATE UNIQUE INDEX IF NOT EXISTS artikel_id_laporan_key
 			ON artikel (id_laporan)`,
+		// Bersihkan artikel perbaikan yang laporannya sudah tidak ada. Ini
+		// terjadi saat akun warga dihapus dan laporannya ikut terhapus,
+		// sementara artikel hasil publikasinya tertinggal.
+		`DELETE FROM artikel a
+			WHERE a.id_laporan IS NOT NULL
+			  AND NOT EXISTS (
+				SELECT 1 FROM laporan l
+				WHERE l.id_laporan::text = a.id_laporan
+			  )`,
 	}
 
 	for _, statement := range statements {
@@ -76,7 +85,10 @@ const artikelSelect = `
 // Artikel eksternal tidak punya nomor laporan/foto, sehingga kolom laporan
 // di-COALESCE menjadi nilai kosong.
 func (r *ArtikelRepository) GetAll(ctx context.Context) ([]domain.Artikel, error) {
+	// Artikel perbaikan hanya tampil selama laporannya masih ada. Artikel
+	// eksternal (id_laporan NULL) tetap tampil tanpa JOIN laporan.
 	rows, err := r.db.Query(ctx, artikelSelect+`
+		WHERE a.id_laporan IS NULL OR l.id_laporan IS NOT NULL
 		ORDER BY a.tanggal_terbit DESC
 	`)
 	if err != nil {
