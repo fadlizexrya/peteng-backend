@@ -117,11 +117,11 @@ func pesanStatusLaporan(status string) (string, string) {
 		return "Validasi gagal",
 			"Validasi teknis gagal. Laporanmu tetap tersimpan dan akan dicoba ulang."
 	case "diproses":
-		return "Laporan sedang ditindaklanjuti",
-			"Dishub sedang menindaklanjuti laporanmu."
+		return "Laporan Dalam Penanganan",
+			"Dishub sudah mulai menangani laporanmu."
 	case "selesai":
-		return "Laporan selesai",
-			"Tindak lanjut laporanmu telah selesai. Terima kasih sudah membantu!"
+		return "Laporan Selesai Ditangani",
+			"Laporanmu sudah selesai ditangani oleh Dishub. Terima kasih sudah membantu!"
 	default:
 		return "Status laporan diperbarui",
 			"Status laporanmu sekarang: " + status
