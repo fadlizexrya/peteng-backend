@@ -256,7 +256,7 @@ func (u *LaporanUsecase) DetailLaporanDishub(
 	ctx context.Context,
 	idLaporan string,
 ) (*domain.LaporanDetail, error) {
-	laporan, err := u.laporanRepo.GetByID(ctx, idLaporan)
+	laporan, err := u.laporanRepo.GetDetailDishubByID(ctx, idLaporan)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, pgx.ErrNoRows
@@ -264,7 +264,7 @@ func (u *LaporanUsecase) DetailLaporanDishub(
 		return nil, err
 	}
 
-	progres, err := u.progresRepo.GetByLaporanID(ctx, laporan.IDLaporan)
+	progres, err := u.progresRepo.GetDetailDishubByLaporanID(ctx, laporan.IDLaporan)
 	if err != nil {
 		return nil, err
 	}
@@ -288,10 +288,9 @@ func (u *LaporanUsecase) DetailLaporanDishub(
 	}
 
 	return &domain.LaporanDetail{
-		Laporan:       *laporan,
-		Pelapor:       pelapor,
-		HasilValidasi: laporan.HasilValidasiAI,
-		Progres:       progres,
+		Laporan: *laporan,
+		Pelapor: pelapor,
+		Progres: progres,
 	}, nil
 }
 

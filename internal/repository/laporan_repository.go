@@ -260,6 +260,59 @@ func (r *LaporanRepository) GetByWargaID(
 	return laporans, nil
 }
 
+// GetDetailDishubByID mengambil data laporan untuk detail Dishub tanpa menarik
+// isi Base64 foto dan foto bukti. Keberadaan foto dikembalikan sebagai URL
+// endpoint foto yang sudah tersedia.
+func (r *LaporanRepository) GetDetailDishubByID(
+	ctx context.Context,
+	idLaporan string,
+) (*domain.Laporan, error) {
+	query := `
+		SELECT id_laporan, COALESCE(nomor_laporan, ''), id_warga,
+		       latitude, longitude, keterangan_lokasi, kategori,
+		       tingkat_kegelapan, deskripsi, status,
+		       COALESCE(status_penanganan, ''),
+		       COALESCE(kondisi_penerangan, ''),
+		       COALESCE(catatan_penanganan, ''),
+		       (foto IS NOT NULL AND foto <> '') AS ada_foto,
+		       (foto_bukti IS NOT NULL AND foto_bukti <> '') AS ada_foto_bukti,
+		       tanggal_penanganan, tanggal_laporan, updated_at,
+		       COALESCE((
+		           SELECT a.id_artikel FROM artikel a
+		           WHERE a.id_laporan = laporan.id_laporan::text
+		       ), '') AS id_artikel
+		FROM laporan
+		WHERE id_laporan = $1
+	`
+
+	var laporan domain.Laporan
+	var adaFoto, adaFotoBukti bool
+	err := r.db.QueryRow(ctx, query, idLaporan).Scan(
+		&laporan.IDLaporan, &laporan.NomorLaporan, &laporan.IDWarga,
+		&laporan.Latitude, &laporan.Longitude, &laporan.KeteranganLokasi,
+		&laporan.Kategori, &laporan.TingkatKegelapan, &laporan.Deskripsi,
+		&laporan.Status,
+		&laporan.StatusPenanganan,
+		&laporan.KondisiPenerangan,
+		&laporan.CatatanPenanganan,
+		&adaFoto, &adaFotoBukti,
+		&laporan.TanggalPenanganan,
+		&laporan.TanggalLaporan, &laporan.UpdatedAt,
+		&laporan.IDArtikel,
+	)
+	if err != nil {
+		return nil, err
+	}
+	laporan.SudahDipublikasikan = laporan.IDArtikel != ""
+	if adaFoto {
+		laporan.FotoURL = "/api/dinas/laporan/" + laporan.IDLaporan + "/foto"
+	}
+	if adaFotoBukti {
+		laporan.FotoBuktiURL = "/api/dinas/laporan/" + laporan.IDLaporan + "/foto-bukti"
+	}
+	return &laporan, nil
+}
+
 func (r *LaporanRepository) GetByID(
 	ctx context.Context,
 	idLaporan string,

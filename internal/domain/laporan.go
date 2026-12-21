@@ -12,6 +12,7 @@ type Laporan struct {
 	NomorLaporan        string          `json:"nomor_laporan"`
 	IDWarga             int             `json:"id_warga"`
 	Foto                string          `json:"foto"`
+	FotoURL             string          `json:"foto_url,omitempty"`
 	Latitude            float64         `json:"latitude"`
 	Longitude           float64         `json:"longitude"`
 	KeteranganLokasi    string          `json:"keterangan_lokasi"`
